@@ -26,6 +26,15 @@
  * so the panel never shows a frame while it is being written. The NN input
  * stays in AXISRAM1, outside the NPU's reserved AXI SRAM window.
  *
+ * Stage M5: edge_post_process decodes the [1,756,85] output (YOLOX flat grid,
+ * 80 COCO classes, per-class NMS at IoU 0.65, edge_postprocess.c) and the
+ * cycle log lists each detection with its label, in model pixels and in the
+ * 640x640 frame. EDGE_DUMP_RAW=1 dumps input, raw output and the detections
+ * on two cycles for the offline check (tools/npu/edge_coco_check.py).
+ *
+ * The ISP also gets a black level and fixed white-balance gains (EDGE_ISP_WB,
+ * see the comment at EDGE_WB_R_Q7).
+ *
  * Sensor and DCMIPP bring-up follow the verified sequence of the dual-pipe test
  * (tests/tiku_stm32n6_dk_dcmipp_dual_pipe.c); the LTDC panel setup follows the
  * camera preview app.
@@ -119,6 +128,48 @@
 #define EDGE_NN_SWAP_RB     0
 #endif
 #define NN_CHANNELS         3U
+
+/* ISP black level and white balance (shared ISP: both pipes, so the NN input
+ * and the panel). Without them the frames are green (channel means R 38,
+ * G 64, B 44) on a ~12 pedestal, and person scores drop. Fixed gains, no
+ * auto white balance; in 1/128 (Q7), < 4.0.
+ *
+ * EDGE_WB_R/G/B are the gains for the R, G, B bytes of the NN input (the
+ * order the model is fed and the dumps show). The ISP's own red gain lands in
+ * the NN's B byte and its blue gain in the NN's R byte (measured 2026-12-06:
+ * raising P1EXCR1 red made the dumped frame bluer), so the macros are written
+ * crosswise below. The Pipe1 frame is in the order the model wants (step 5:
+ * RGB beats swapped), so only the gain fields are swapped, not the data.
+ * Values: a white wall in two dumps, unclipped pixels, pedestal removed
+ * (NN-R x2.23 / x2.49, NN-B x1.68 / x1.63; the mean of the two is used).
+ *
+ * Register encoding (P1EXCRx): gain = MULT / 128 * 2^SHF, as ST's ISP
+ * middleware uses it; P1BLCCR: 8-bit black value per channel + enable. */
+#ifndef EDGE_ISP_WB
+#define EDGE_ISP_WB         1
+#endif
+#ifndef EDGE_ISP_BLACK
+#define EDGE_ISP_BLACK      12U
+#endif
+#ifndef EDGE_WB_R_Q7
+#define EDGE_WB_R_Q7        302U    /* x2.36 */
+#endif
+#ifndef EDGE_WB_G_Q7
+#define EDGE_WB_G_Q7        128U    /* x1.00 */
+#endif
+#ifndef EDGE_WB_B_Q7
+#define EDGE_WB_B_Q7        212U    /* x1.66 */
+#endif
+#define EDGE_EXCR_SHF(g)    ((g) > 510U ? 2U : ((g) > 255U ? 1U : 0U))
+#define EDGE_EXCR_MULT(g)   ((((g) + (1U << EDGE_EXCR_SHF(g)) / 2U) >> \
+                              EDGE_EXCR_SHF(g)) > 255U ? 255U : \
+                             (((g) + (1U << EDGE_EXCR_SHF(g)) / 2U) >> \
+                              EDGE_EXCR_SHF(g)))
+#define EDGE_EXCR_FIELD(g, shf_pos, mult_pos) \
+    ((EDGE_EXCR_SHF(g) << (shf_pos)) | (EDGE_EXCR_MULT(g) << (mult_pos)))
+_Static_assert(EDGE_WB_R_Q7 < 1020U && EDGE_WB_G_Q7 < 1020U &&
+               EDGE_WB_B_Q7 < 1020U, "white-balance gains must be < 4.0");
+_Static_assert(EDGE_ISP_BLACK <= 255U, "black level is 8 bits");
 /* COCO model output: one row per grid cell (24x24 + 12x12 + 6x6), 85 channels
  * per row (tx, ty, tw, th, obj, 80 classes). */
 #define EDGE_OUT_ROWS       756U
@@ -173,7 +224,9 @@ typedef enum {
 #define EDGE_EV_INFER_DONE  ((tiku_event_t)(TIKU_EVENT_USER + 0x10U))
 #define EDGE_EV_POST_DONE   ((tiku_event_t)(TIKU_EVENT_USER + 0x11U))
 
-#define EDGE_MAX_DETS       8
+#define EDGE_MAX_DETS       EDGE_PP_MAX_OUT
+/* Detections printed per cycle. */
+#define EDGE_LOG_DETS       8
 #ifndef EDGE_SCORE_THR
 #define EDGE_SCORE_THR      EDGE_PP_SCORE_THR
 #endif
@@ -204,6 +257,10 @@ static struct {
     edge_det_t det[EDGE_MAX_DETS];
     uint32_t cycles;                    /* DWT cycles spent in edge_pp_run */
 } edge_post_result;
+
+/* Decoder input, filled once in edge_npu_setup(): the model-owned output
+ * buffer with its quantisation. Posted with EDGE_EV_INFER_DONE. */
+static edge_pp_input_t edge_pp_in;
 
 static void edge_ltdc_error(tiku_ltdc_handle_t *handle,
                             tiku_ltdc_error_flags_t errors) {
@@ -411,6 +468,14 @@ static int edge_dcmipp_start(void) {
         .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
     };
     const tiku_dcmipp_isp_config_t isp = {
+#if EDGE_ISP_WB
+        .black_level = (EDGE_ISP_BLACK << 24) | (EDGE_ISP_BLACK << 16) |
+                       (EDGE_ISP_BLACK << 8) | 1U,
+        /* Crosswise: ISP red field = NN blue, ISP blue field = NN red. */
+        .exposure1 = EDGE_EXCR_FIELD(EDGE_WB_B_Q7, 28, 20) | 1U,
+        .exposure2 = EDGE_EXCR_FIELD(EDGE_WB_G_Q7, 28, 20) |
+                     EDGE_EXCR_FIELD(EDGE_WB_R_Q7, 12, 4),
+#endif
         .demosaic = 1U, /* RGGB, linear interpolation. */
     };
     const tiku_dcmipp_postproc_config_t pipe1_post = {
@@ -467,6 +532,11 @@ static int edge_dcmipp_start(void) {
         tiku_dcmipp_arch_enable_input() != TIKU_DCMIPP_OK) {
         return -1;
     }
+    /* Read back: what the ISP actually runs with. */
+    TIKU_PRINTF("edge: isp blc=0x%08lx excr1=0x%08lx excr2=0x%08lx\n",
+                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1BLCCR),
+                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR1),
+                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR2));
     if (tiku_stm32n6570_imx335_start() != TIKU_IMX335_OK) {
         return -2;
     }
@@ -686,6 +756,16 @@ static int edge_npu_setup(void) {
             return -25;
         }
     }
+    if (!(edge_io.outputs[0].scale > 0.0f)) {
+        TIKU_PRINTF("edge: model output has no scale\n");
+        return -26;
+    }
+    edge_pp_in.data = (const int8_t *)edge_nn.out_buf[0];
+    edge_pp_in.scale = edge_io.outputs[0].scale;
+    edge_pp_in.zero_point = edge_io.outputs[0].zero_point;
+    TIKU_PRINTF("edge: decode score_thr_pct=%d iou_pct=%d max_out=%d\n",
+                (int)(EDGE_SCORE_THR * 100.0f + 0.5f),
+                (int)(EDGE_NMS_IOU * 100.0f + 0.5f), (int)EDGE_MAX_DETS);
     TIKU_PRINTF("edge: model ready, input %s %s, %s order, buffer owned by "
                 "the model\n", edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ?
                 "int8" : "uint8", edge_nn.in_nchw ? "NCHW" : "NHWC",
@@ -696,6 +776,28 @@ static int edge_npu_setup(void) {
 /* Convert Pipe1's RGB888 frame into the model's input tensor: channel order,
  * layout (NHWC or NCHW) and quantisation (q = pixel + zero_point, clamped; the
  * ST models take 0..255 pixels with the scale folded in). */
+#if defined(EDGE_FOCUS_METRIC) && EDGE_FOCUS_METRIC
+/* Focus aid (debug flag): mean squared difference between neighbouring green
+ * values of the Pipe1 frame, horizontal plus vertical. Higher is sharper; it
+ * also grows with brightness and scene texture, so compare readings of one
+ * scene under the same light. Call after the frame was invalidated. */
+static unsigned long edge_focus_metric(void) {
+    unsigned long long acc = 0ULL;
+    uint32_t y, x;
+
+    for (y = 0U; y + 1U < NN_H; ++y) {
+        for (x = 0U; x + 1U < NN_W; ++x) {
+            const uint8_t *p = edge_nn_in + (y * NN_W + x) * NN_CHANNELS + 1U;
+            int dx = (int)p[NN_CHANNELS] - (int)p[0];
+            int dy = (int)p[NN_W * NN_CHANNELS] - (int)p[0];
+
+            acc += (unsigned long long)(dx * dx + dy * dy);
+        }
+    }
+    return (unsigned long)(acc / ((NN_H - 1U) * (NN_W - 1U)));
+}
+#endif
+
 static void edge_prepare_input(void) {
     const uint8_t *src = edge_nn_in;
     const int lo = edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ? -128 : 0;
@@ -791,6 +893,19 @@ static void edge_dump_raw(unsigned cycle) {
     /* Raw Pipe1 RGB888 capture (R,G,B per pixel, 192x192) the NPU input was
      * converted from. */
     edge_hex_dump("I", edge_nn_in, NN_BYTES);
+    /* The detections the device computed from these bytes: class, score in
+     * 1/65536, box in 1/16 model pixel. */
+    for (o = 0U; o < (unsigned)edge_post_result.count; ++o) {
+        const edge_det_t *d = &edge_post_result.det[o];
+
+        TIKU_PRINTF("DDET:%u:%ld:%ld:%ld:%ld:%ld\n", (unsigned)d->cls,
+                    (long)(d->score * 65536.0f + 0.5f),
+                    (long)(d->x1 * 16.0f + 0.5f), (long)(d->y1 * 16.0f + 0.5f),
+                    (long)(d->x2 * 16.0f + 0.5f), (long)(d->y2 * 16.0f + 0.5f));
+    }
+    TIKU_PRINTF("DUMP_QUANT scale_n=%ld zp=%d\n",
+                (long)(edge_pp_in.scale * 1e9f + 0.5f),
+                (int)edge_pp_in.zero_point);
     TIKU_PRINTF("DUMP_END cycle=%u\n", cycle);
 }
 #endif
@@ -828,19 +943,25 @@ static void edge_sample_green(const uint16_t *buffer, unsigned *min,
 /* Second process: postprocessing. Cooperative, so it runs to completion
  * before edge_main gets the CPU back. DCMIPP and timer events are broadcast to
  * every process, so anything but its own event is ignored.
- *
- * M4b: no decode yet.  The COCO model's single [1,756,85] tensor needs the
- * YOLOX decoder and per-class NMS that M5 brings; the person-model decoder in
- * edge_postprocess.c would misread it. */
+ * The event data is &edge_pp_in; edge_main invalidated the output tensor
+ * before posting. If the reply cannot be posted, edge_main's cycle timer
+ * reports a post timeout. */
 TIKU_PROCESS_THREAD(edge_post_process, ev, data) {
+    static uint32_t c0;
+
     TIKU_PROCESS_BEGIN();
-    (void)data;
 
     while (1) {
         TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == EDGE_EV_INFER_DONE);
-        edge_post_result.count = 0;
-        edge_post_result.cycles = 0U;
-        tiku_process_post(&edge_main_process, EDGE_EV_POST_DONE, NULL);
+        c0 = edge_cycles();
+        edge_post_result.count =
+            edge_pp_run((const edge_pp_input_t *)data, EDGE_SCORE_THR,
+                        EDGE_NMS_IOU, edge_post_result.det, EDGE_MAX_DETS);
+        edge_post_result.cycles = edge_cycles() - c0;
+        if (!tiku_process_post(&edge_main_process, EDGE_EV_POST_DONE,
+                               &edge_post_result)) {
+            TIKU_PRINTF("edge: post-done event dropped\n");
+        }
     }
 
     TIKU_PROCESS_END();
@@ -1090,6 +1211,10 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     c0 = edge_cycles();
                     edge_prepare_input();
                     prep_x10 = edge_cycles_to_ms10(edge_cycles() - c0);
+#if defined(EDGE_FOCUS_METRIC) && EDGE_FOCUS_METRIC
+                    TIKU_PRINTF("edge: focus=%lu tick=%u\n",
+                                edge_focus_metric(), (unsigned)tick);
+#endif
                     cyc_npu = edge_cycles();
                     rc = tiku_npu_run(&edge_model, edge_run_in, edge_run_out);
                     if (rc != TIKU_NPU_OK) {
@@ -1127,7 +1252,11 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                                                edge_nn.out_bytes[0]);
                 state = EDGE_STATE_POSTPROCESSING;
                 tiku_timer_set_event(&edge_cycle_timer, CYCLE_TIMEOUT_TICKS);
-                tiku_process_post(&edge_post_process, EDGE_EV_INFER_DONE, NULL);
+                if (!tiku_process_post(&edge_post_process, EDGE_EV_INFER_DONE,
+                                       &edge_pp_in)) {
+                    TIKU_PRINTF("edge: infer-done event dropped\n");
+                    error = -15;
+                }
             }
         } else if (ev == EDGE_EV_POST_DONE &&
                    state == EDGE_STATE_POSTPROCESSING) {
@@ -1170,11 +1299,13 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                         (unsigned)csi_errors, (unsigned)edge_ltdc_errors,
                         (unsigned long)(tiku_hspi_errors() - hspi_err0),
                         (unsigned long)edge_fuif, (unsigned)edge_front);
-            for (i = 0; i < edge_post_result.count && i < 5; ++i) {
+            for (i = 0; i < edge_post_result.count && i < EDGE_LOG_DETS;
+                 ++i) {
                 const edge_det_t *d = &edge_post_result.det[i];
 
-                TIKU_PRINTF("edge:   det %d score_pct=%d box192=[%d,%d,%d,%d] "
-                            "box640=[%d,%d,%d,%d]\n", i,
+                TIKU_PRINTF("edge:   det %d %s(%u) score_pct=%d "
+                            "box192=[%d,%d,%d,%d] box640=[%d,%d,%d,%d]\n", i,
+                            edge_pp_label(d->cls), (unsigned)d->cls,
                             (int)(d->score * 100.0f + 0.5f),
                             (int)(d->x1 + 0.5f), (int)(d->y1 + 0.5f),
                             (int)(d->x2 + 0.5f), (int)(d->y2 + 0.5f),
@@ -1193,6 +1324,12 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
 #if defined(EDGE_DUMP_RAW) && EDGE_DUMP_RAW
             if (cycles_done == 4U || cycles_done == 14U) {
                 edge_dump_raw((unsigned)cycles_done);
+                /* The dump takes ~35 s of UART; restart the period from now
+                 * so the late ticks are not replayed back-to-back as skipped
+                 * cycles (debug build only). */
+                if (!last_tick_seen) {
+                    tiku_timer_restart(&edge_timer);
+                }
             }
 #endif
         }
