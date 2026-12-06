@@ -227,8 +227,11 @@ typedef enum {
 #define EDGE_MAX_DETS       EDGE_PP_MAX_OUT
 /* Detections printed per cycle. */
 #define EDGE_LOG_DETS       8
+/* 0.50, above the decoder's 0.40 default: at 0.40 the M6 runs drew one-off
+ * boxes on empty areas (a 0.48 "chair" on nothing) and low-confidence
+ * near-class guesses (bins as "cup" at 0.42-0.53). */
 #ifndef EDGE_SCORE_THR
-#define EDGE_SCORE_THR      EDGE_PP_SCORE_THR
+#define EDGE_SCORE_THR      0.50f
 #endif
 #ifndef EDGE_NMS_IOU
 #define EDGE_NMS_IOU        EDGE_PP_IOU_THR
@@ -973,6 +976,161 @@ static int edge_to640(float u) {
     return (int)(67.2f + 2.634f * u + 0.5f);
 }
 
+/* M6 box overlay. Boxes are drawn into the back display buffer before the
+ * swap, so they go on screen together with the frame the NPU saw, and the next
+ * Pipe2 capture into that buffer erases them (no stale overlay). Only the rows
+ * the panel shows (WINDOW_TOP_LINE .. +PANEL_HEIGHT) are drawn; sides outside
+ * them are skipped. EDGE_OVERLAY=0 turns the drawing off. */
+#ifndef EDGE_OVERLAY
+#define EDGE_OVERLAY        1
+#endif
+#define EDGE_BOX_THICK      3
+#define EDGE_VIS_Y0         ((int)WINDOW_TOP_LINE)
+#define EDGE_VIS_Y1         ((int)(WINDOW_TOP_LINE + PANEL_HEIGHT))
+#define EDGE_PALETTE_N      8U
+
+/* RGB565, indexed by cls % 8; class 0 (person) is red. */
+static const uint16_t edge_palette[EDGE_PALETTE_N] = {
+    0xF800U, 0x07E0U, 0x001FU, 0xFFE0U, 0x07FFU, 0xF81FU, 0xFD20U, 0xFFFFU,
+};
+static const char *const edge_palette_name[EDGE_PALETTE_N] = {
+    "red", "green", "blue", "yellow", "cyan", "magenta", "orange", "white",
+};
+
+/* Boxes drawn this cycle, clamped, in draw order (for the read-back check). */
+typedef struct {
+    int x1, y1, x2, y2;                 /* half-open, 640-space */
+    int tx, ty;                         /* outline thickness actually used */
+    uint16_t colour;
+} edge_box_t;
+
+static edge_box_t edge_boxes[EDGE_MAX_DETS];
+static int edge_box_count;
+
+static int edge_clamp(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Half-open rectangle, clipped to the buffer width and the visible rows. */
+static void edge_fill_rect(uint16_t *buf, int x0, int y0, int x1, int y1,
+                           uint16_t colour) {
+    int x;
+    int y;
+
+    x0 = edge_clamp(x0, 0, (int)DISP_W);
+    x1 = edge_clamp(x1, 0, (int)DISP_W);
+    y0 = edge_clamp(y0, EDGE_VIS_Y0, EDGE_VIS_Y1);
+    y1 = edge_clamp(y1, EDGE_VIS_Y0, EDGE_VIS_Y1);
+    for (y = y0; y < y1; ++y) {
+        uint16_t *row = buf + (uint32_t)y * DISP_W;
+
+        for (x = x0; x < x1; ++x) {
+            row[x] = colour;
+        }
+    }
+}
+
+/* Outline of EDGE_BOX_THICK px, drawn inside the box. Returns 1 if some of
+ * it is on screen (and records it for edge_overlay_check), else 0. */
+static int edge_draw_box(uint16_t *buf, int x1, int y1, int x2, int y2,
+                         uint16_t colour) {
+    edge_box_t *b;
+    int t;
+
+    if (x2 < x1) {
+        t = x1; x1 = x2; x2 = t;
+    }
+    if (y2 < y1) {
+        t = y1; y1 = y2; y2 = t;
+    }
+    x1 = edge_clamp(x1, 0, (int)DISP_W);
+    x2 = edge_clamp(x2, 0, (int)DISP_W);
+    y1 = edge_clamp(y1, 0, (int)DISP_H);
+    y2 = edge_clamp(y2, 0, (int)DISP_H);
+    if (x2 <= x1 || y2 <= y1 || y1 >= EDGE_VIS_Y1 || y2 <= EDGE_VIS_Y0 ||
+        edge_box_count >= (int)EDGE_MAX_DETS) {
+        return 0;
+    }
+    b = &edge_boxes[edge_box_count++];
+    b->x1 = x1;
+    b->y1 = y1;
+    b->x2 = x2;
+    b->y2 = y2;
+    b->tx = (x2 - x1) < EDGE_BOX_THICK ? (x2 - x1) : EDGE_BOX_THICK;
+    b->ty = (y2 - y1) < EDGE_BOX_THICK ? (y2 - y1) : EDGE_BOX_THICK;
+    b->colour = colour;
+
+    edge_fill_rect(buf, x1, y1, x2, y1 + b->ty, colour);            /* top */
+    edge_fill_rect(buf, x1, y2 - b->ty, x2, y2, colour);            /* bottom */
+    edge_fill_rect(buf, x1, y1, x1 + b->tx, y2, colour);            /* left */
+    edge_fill_rect(buf, x2 - b->tx, y1, x2, y2, colour);            /* right */
+    return 1;
+}
+
+static int edge_box_covers(const edge_box_t *b, int x, int y) {
+    if (x < b->x1 || x >= b->x2 || y < b->y1 || y >= b->y2) {
+        return 0;
+    }
+    return x < b->x1 + b->tx || x >= b->x2 - b->tx ||
+           y < b->y1 + b->ty || y >= b->y2 - b->ty;
+}
+
+/* Expected colour at (x, y): that of the last box drawn over it. */
+static int edge_expected(int x, int y, uint16_t *colour) {
+    int k;
+
+    for (k = edge_box_count - 1; k >= 0; --k) {
+        if (edge_box_covers(&edge_boxes[k], x, y)) {
+            *colour = edge_boxes[k].colour;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Read back the midpoint of every visible side from memory (the buffer was
+ * cleaned, so dropping its lines loses nothing) and count the pixels that do
+ * not hold the box colour: a missing clean shows up here as camera pixels.
+ * *checked gets the number of pixels compared. */
+static int edge_overlay_check(const uint16_t *buf, int *checked) {
+    int mism = 0;
+    int n = 0;
+    int k;
+
+    for (k = 0; k < edge_box_count; ++k) {
+        const edge_box_t *b = &edge_boxes[k];
+        int vy0 = b->y1 > EDGE_VIS_Y0 ? b->y1 : EDGE_VIS_Y0;
+        int vy1 = b->y2 < EDGE_VIS_Y1 ? b->y2 : EDGE_VIS_Y1;
+        int mx = (b->x1 + b->x2) / 2;
+        int my = (vy0 + vy1) / 2;
+        int px[4];
+        int py[4];
+        int s;
+
+        px[0] = mx;            py[0] = b->y1;          /* top */
+        px[1] = mx;            py[1] = b->y2 - 1;      /* bottom */
+        px[2] = b->x1;         py[2] = my;             /* left */
+        px[3] = b->x2 - 1;     py[3] = my;             /* right */
+        for (s = 0; s < 4; ++s) {
+            const volatile uint16_t *p;
+            uint16_t want;
+
+            if (py[s] < EDGE_VIS_Y0 || py[s] >= EDGE_VIS_Y1 ||
+                !edge_expected(px[s], py[s], &want)) {
+                continue;
+            }
+            p = buf + (uint32_t)py[s] * DISP_W + (uint32_t)px[s];
+            tiku_stm32n6_dcache_invalidate((const void *)p, sizeof(*p));
+            ++n;
+            if (*p != want) {
+                ++mism;
+            }
+        }
+    }
+    *checked = n;
+    return mism;
+}
+
 TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     static edge_state_t state;
     static int error;
@@ -1006,6 +1164,10 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     static unsigned g_max;
     static unsigned g_mean;
     static uint32_t hspi_err0;
+    static unsigned long draw_x10;
+    static unsigned long draw_max_x10;
+    static uint32_t boxes_drawn;
+    static uint32_t overlay_mism;
     struct tiku_timer *expired;
 
     TIKU_PROCESS_BEGIN();
@@ -1028,6 +1190,9 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     cap_max = 0UL;
     npu_min_x10 = 0xFFFFFFFFUL;
     npu_max_x10 = 0UL;
+    draw_max_x10 = 0UL;
+    boxes_drawn = 0U;
+    overlay_mism = 0U;
 
     TIKU_BOARD_LCD_INIT();
     TIKU_BOARD_CAMERA_INIT();
@@ -1262,10 +1427,32 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                    state == EDGE_STATE_POSTPROCESSING) {
             unsigned o;
             int i;
+            int mism = 0;
+            int checked = 0;
+            uint32_t cd;
 
             uint8_t back = (uint8_t)(edge_front ^ 1U);
 
             tiku_timer_stop(&edge_cycle_timer);
+
+            /* M6: boxes into the back buffer, before the clean below. */
+            cd = edge_cycles();
+            edge_box_count = 0;
+#if EDGE_OVERLAY
+            for (i = 0; i < edge_post_result.count; ++i) {
+                const edge_det_t *d = &edge_post_result.det[i];
+
+                (void)edge_draw_box(edge_disp_buf[back], edge_to640(d->x1),
+                                    edge_to640(d->y1), edge_to640(d->x2),
+                                    edge_to640(d->y2),
+                                    edge_palette[d->cls % EDGE_PALETTE_N]);
+            }
+#endif
+            draw_x10 = edge_cycles_to_ms10(edge_cycles() - cd);
+            if (draw_x10 > draw_max_x10) {
+                draw_max_x10 = draw_x10;
+            }
+            boxes_drawn += (uint32_t)edge_box_count;
 
             /* Present the back buffer: write back anything the CPU drew into
              * it (the M6 boxes), then switch the layer. The driver reloads at
@@ -1280,33 +1467,49 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                 error = -14;
             }
             edge_front = back;
+            if (edge_box_count > 0) {
+                mism = edge_overlay_check(edge_disp_buf[back], &checked);
+                overlay_mism += (uint32_t)mism;
+            }
 
             total_ms = TICKS_TO_MS(tiku_clock_time() - t_tick);
             post_x10 = edge_cycles_to_ms10(edge_post_result.cycles);
             state = EDGE_STATE_IDLE;
             ++cycles_done;
             TIKU_PRINTF("edge: cycle=%u dt_ms=%lu cap_ms=%lu prep_ms=%lu."
-                        "%lu npu_ms=%lu.%lu post_ms=%lu.%lu total_ms=%lu "
-                        "green=%u/%u/%u dets=%d skipped=%u stray=%u "
+                        "%lu npu_ms=%lu.%lu post_ms=%lu.%lu draw_ms=%lu.%lu "
+                        "total_ms=%lu green=%u/%u/%u dets=%d drawn=%d "
+                        "skipped=%u stray=%u "
                         "csi_err=%u ltdc_err=0x%x hspi_err=%lu fuif=%lu "
                         "front=%u\n",
                         (unsigned)cycles_done, dt_ms, cap_ms,
                         prep_x10 / 10UL, prep_x10 % 10UL,
                         npu_x10 / 10UL, npu_x10 % 10UL,
-                        post_x10 / 10UL, post_x10 % 10UL, total_ms,
+                        post_x10 / 10UL, post_x10 % 10UL,
+                        draw_x10 / 10UL, draw_x10 % 10UL, total_ms,
                         g_min, g_max, g_mean, edge_post_result.count,
+                        edge_box_count,
                         (unsigned)skipped, (unsigned)stray,
                         (unsigned)csi_errors, (unsigned)edge_ltdc_errors,
                         (unsigned long)(tiku_hspi_errors() - hspi_err0),
                         (unsigned long)edge_fuif, (unsigned)edge_front);
+            if (edge_box_count > 0) {
+                if (mism == 0) {
+                    TIKU_PRINTF("edge: overlay ok checked=%d\n", checked);
+                } else {
+                    TIKU_PRINTF("edge: overlay mismatch n=%d of %d\n", mism,
+                                checked);
+                }
+            }
             for (i = 0; i < edge_post_result.count && i < EDGE_LOG_DETS;
                  ++i) {
                 const edge_det_t *d = &edge_post_result.det[i];
 
-                TIKU_PRINTF("edge:   det %d %s(%u) score_pct=%d "
+                TIKU_PRINTF("edge:   det %d %s(%u) score_pct=%d col=%s "
                             "box192=[%d,%d,%d,%d] box640=[%d,%d,%d,%d]\n", i,
                             edge_pp_label(d->cls), (unsigned)d->cls,
                             (int)(d->score * 100.0f + 0.5f),
+                            edge_palette_name[d->cls % EDGE_PALETTE_N],
                             (int)(d->x1 + 0.5f), (int)(d->y1 + 0.5f),
                             (int)(d->x2 + 0.5f), (int)(d->y2 + 0.5f),
                             edge_to640(d->x1), edge_to640(d->y1),
@@ -1371,6 +1574,10 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     (unsigned long)(tiku_hspi_errors() - hspi_err0),
                     (unsigned long)edge_fuif, (unsigned long)edge_terr,
                     unload_rc, shutdown_rc);
+        TIKU_PRINTF("edge: overlay=%d boxes_drawn=%lu overlay_mismatch=%lu "
+                    "draw_ms max=%lu.%lu\n", (int)EDGE_OVERLAY,
+                    (unsigned long)boxes_drawn, (unsigned long)overlay_mism,
+                    draw_max_x10 / 10UL, draw_max_x10 % 10UL);
     }
 
     while (1) {
