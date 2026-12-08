@@ -31,8 +31,14 @@
  * machine, the replies) is complete.  The hardware layer, the hs_hw_* functions
  * and the hs_*_isr handlers, are stubs marked TODO: USART1 needs RTO/DMA
  * register definitions and an NVIC vector, and the RX, TX and CRC DMA channels
- * need their request numbers, linked lists and vectors.  The tiku_prof API
- * does not exist yet either; hs_prof_* stands in for it.
+ * need their request numbers, linked lists and vectors.
+ *
+ * Timing comes from the kernel profiler (kernel/timers/tiku_prof.h, built
+ * with TIKU_PROF_ENABLE=1, which the harness build sets).  The NPU driver
+ * times REGION_NPU itself; the harness times the other regions and maps one
+ * snapshot per image onto timing_t (harness_timing.h).  irq_npu counts every
+ * exception in REGION_NPU except the kernel tick and the NPU's own interrupt,
+ * so the harness must start no threads: a thread switch would count.
  *
  * Build: make BOARD=stm32n6570_dk TIKU_STM32N6_DK_HARNESS_ENABLE=1
  *        TIKU_SHELL_ENABLE=0
@@ -46,6 +52,8 @@
 #include <string.h>
 
 #include <interfaces/npu/tiku_npu.h>
+#include <kernel/timers/tiku_cycles.h>
+#include <kernel/timers/tiku_prof.h>
 
 #include <arch/stm32n6/tiku_cache_arch.h>
 #include <arch/stm32n6/tiku_cpu_freq_boot_arch.h>
@@ -54,6 +62,7 @@
 
 #include "edge_postprocess.h"
 #include "harness_proto.h"
+#include "harness_timing.h"
 
 #if !(TIKU_HAS_NPU + 0)
 #error "The harness needs TIKU_NPU_ENABLE=1"
@@ -200,7 +209,6 @@ static tiku_npu_model_io_t hs_io;
 static void               *hs_in_buf;           /* model-owned input */
 static uint32_t            hs_in_bytes;
 static void               *hs_out_buf;
-static uint32_t            hs_out_bytes;
 static edge_pp_input_t     hs_pp_in;
 static const void         *hs_run_in[TIKU_NPU_MODEL_MAX_IO];
 static void               *hs_run_out[TIKU_NPU_MODEL_MAX_IO];
@@ -240,73 +248,24 @@ static uint32_t hs_crc32(const void *buf, size_t len) {
 }
 
 /*---------------------------------------------------------------------------*/
-/* Profiling shim (stands in for the tiku_prof API of protocol section 8.3)  */
+/* Profiling (kernel tiku_prof; regions and mapping in harness_timing.h)     */
 /*---------------------------------------------------------------------------*/
 
-/* TODO: replace with tiku_prof_* once it exists, with REGION_NPU begun and
- * ended inside the LL-ATON driver around its cache maintenance.  Until then
- * REGION_NPU here runs from tiku_npu_run() to the NPU_DONE dispatch, which
- * adds the event latency, and tim_npu / irq_npu are not measured (tim_hz = 0
- * tells the host to skip the cross-check). */
-enum { HS_REGION_NPU = 0, HS_REGION_NMS, HS_REGION_FEAT, HS_REGION_DISC,
-       HS_REGION_CROP };
+/* Start an image's measurements: drop anything a failed or aborted image
+ * left, then record only if CONFIG asked for profiling (section 8.2). */
+static void hs_prof_start(void) {
+    tiku_prof_snapshot_t discard;
 
-static uint8_t  hs_prof_on;
-static uint32_t hs_prof_t0[PROF_N_REGIONS];
-static uint32_t hs_prof_cyc[PROF_N_REGIONS];
-static uint16_t hs_prof_valid;
-static uint32_t hs_prof_ovh;
-
-static inline uint32_t hs_cycles(void) {
-    return TIKU_REG32(STM32N6_DWT_CYCCNT);
-}
-
-static inline void hs_prof_begin(unsigned r) {
-    if (hs_prof_on) {
-        hs_prof_t0[r] = hs_cycles();
-    }
-}
-
-static inline void hs_prof_end(unsigned r) {
-    if (hs_prof_on) {
-        hs_prof_cyc[r] = hs_cycles() - hs_prof_t0[r];
-        hs_prof_valid |= (uint16_t)(1U << r);
-    }
-}
-
-static void hs_prof_init(void) {
-    uint32_t best = 0xFFFFFFFFUL;
-    unsigned i;
-
-    TIKU_REG32(STM32N6_SCB_DEMCR) |= STM32N6_SCB_DEMCR_TRCENA;
-    TIKU_REG32(STM32N6_DWT_CTRL) |= STM32N6_DWT_CTRL_CYCCNTENA;
-
-    /* Overhead of an empty begin/end pair: the smallest of a few tries. */
-    hs_prof_on = 1U;
-    for (i = 0U; i < 16U; ++i) {
-        hs_prof_begin(HS_REGION_CROP);
-        hs_prof_end(HS_REGION_CROP);
-        if (hs_prof_cyc[HS_REGION_CROP] < best) {
-            best = hs_prof_cyc[HS_REGION_CROP];
-        }
-    }
-    hs_prof_ovh = best;
-    memset(hs_prof_cyc, 0, sizeof hs_prof_cyc);
-    hs_prof_valid = 0U;
+    tiku_prof_snapshot(&discard);
+    tiku_prof_enable((hs.cfg.flags & CFG_FLAG_PROFILE) ? 1 : 0);
 }
 
 /* Fill timing_t and clear the counters, once per image. */
 static void hs_prof_snapshot(timing_t *out) {
-    memset(out, 0, sizeof *out);
-    out->cpu_hz = (uint32_t)tiku_cpu_stm32n6_clock_get_hz();
-    out->npu_hz = 0U;           /* TODO: read the NPU clock from RCC */
-    memcpy(out->cyc, hs_prof_cyc, sizeof out->cyc);
-    out->tim_npu = 0U;
-    out->tim_hz = 0U;
-    out->irq_npu = 0U;
-    out->valid = hs_prof_valid;
-    memset(hs_prof_cyc, 0, sizeof hs_prof_cyc);
-    hs_prof_valid = 0U;
+    tiku_prof_snapshot_t s;
+
+    tiku_prof_snapshot(&s);
+    hs_timing_fill(out, &s, 0U);    /* TODO: read the NPU clock from RCC */
 }
 
 /*---------------------------------------------------------------------------*/
@@ -831,8 +790,6 @@ static int hs_model_setup(void) {
         t->shape[2] != EDGE_PP_ROW || !(t->scale > 0.0f)) {
         return -4;
     }
-    hs_out_bytes = t->shape[1] * t->shape[2];
-
     hs_in_buf = tiku_npu_model_io_buffer(&hs_model, 0, 0U);
     hs_out_buf = tiku_npu_model_io_buffer(&hs_model, 1, 0U);
     if (hs_in_buf == NULL || hs_out_buf == NULL) {
@@ -856,15 +813,21 @@ static void hs_hello_init(void) {
         }
     }
     hs.hello.model_crc = (uint32_t)HS_MODEL_CRC;
-    hs.hello.build_flags = BUILD_FLAG_PROFILING | BUILD_FLAG_HARNESS |
+    hs.hello.build_flags = BUILD_FLAG_HARNESS |
                            (HS_HAVE_DISC ? BUILD_FLAG_DISC : 0U);
+#if (TIKU_PROF_ENABLE + 0)
+    hs.hello.build_flags |= BUILD_FLAG_PROFILING;
+    if (tiku_cycles_exc_available()) {
+        hs.hello.build_flags |= BUILD_FLAG_IRQ_COUNTED;
+    }
+#endif
     hs.hello.cpu_hz = (uint32_t)tiku_cpu_stm32n6_clock_get_hz();
     hs.hello.npu_hz = 0U;       /* TODO: read the NPU clock from RCC */
     hs.hello.in_channels = 3U;
     /* A model that failed the checks reports format 0: the host refuses it. */
     hs.hello.in_format = hs.model_ok ? FMT_INT8_RGB888 : 0U;
     hs.hello.max_det = HS_MAX_DET;
-    hs.hello.prof_overhead = hs_prof_ovh;
+    hs.hello.prof_overhead = tiku_prof_overhead();
     hs.hello.sz_pkt_hdr = sizeof(pkt_hdr_t);
     hs.hello.sz_img_hdr = sizeof(img_hdr_t);
     hs.hello.sz_result_hdr = sizeof(result_hdr_t);
@@ -890,7 +853,7 @@ static void hs_on_init(void) {
     hs.cfg.flags = CFG_FLAG_PROFILE;
     hs.cfg.rx_timeout_ms = HS_DEFAULT_RX_TIMEOUT_MS;
 
-    hs_prof_init();
+    tiku_prof_init();
     rc = hs_model_setup();
     hs.model_ok = (rc == 0);
     if (hs.model_ok) {
@@ -986,8 +949,8 @@ static void hs_on_crc_done(void) {
     }
 
     hs.state = ST_RUN;
-    hs_prof_on = (hs.cfg.flags & CFG_FLAG_PROFILE) ? 1U : 0U;
-    hs_prof_begin(HS_REGION_NPU);
+    hs_prof_start();
+    /* The driver times REGION_NPU, its cache work included (section 8.2). */
     rc = tiku_npu_run(&hs_model, hs_run_in, hs_run_out);
     if (rc != TIKU_NPU_OK) {
         hs_send_error(hs.seq, ERR_NPU_FAIL, (uint32_t)rc);
@@ -1011,9 +974,7 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
         return;
     }
     tiku_timer_stop(&hs_npu_timer);
-    /* TODO: the output invalidate belongs in the driver, inside REGION_NPU. */
-    tiku_stm32n6_dcache_invalidate(hs_out_buf, hs_out_bytes);
-    hs_prof_end(HS_REGION_NPU);
+    /* The driver invalidated the output and ended REGION_NPU. */
 
     model_err = tiku_npu_model_last_error(&hs_model);
     if (model_err != TIKU_NPU_OK) {
@@ -1024,31 +985,31 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
 
     /* Decode and NMS down to the eval floor; one extra slot detects
      * truncation. */
-    hs_prof_begin(HS_REGION_NMS);
+    tiku_prof_begin(HS_REGION_NMS);
     n = edge_pp_run(&hs_pp_in, hs.cfg.score_floor_eval, hs.cfg.nms_iou,
                     hs_dets, (int)hs.cfg.max_det + 1);
-    hs_prof_end(HS_REGION_NMS);
+    tiku_prof_end(HS_REGION_NMS);
     if (n > (int)hs.cfg.max_det) {
         n = (int)hs.cfg.max_det;
         status |= RES_STATUS_TRUNC;
     }
 
     if (hs.cfg.flags & (CFG_FLAG_FEATURES | CFG_FLAG_DISC)) {
-        hs_prof_begin(HS_REGION_FEAT);
+        tiku_prof_begin(HS_REGION_FEAT);
         n_feat = hs_features(hs_dets, n, hs.cfg.score_floor_deploy);
-        hs_prof_end(HS_REGION_FEAT);
+        tiku_prof_end(HS_REGION_FEAT);
     }
     if ((hs.cfg.flags & CFG_FLAG_DISC) && HS_HAVE_DISC) {
-        hs_prof_begin(HS_REGION_DISC);
+        tiku_prof_begin(HS_REGION_DISC);
         if (hs_discriminator(&disc) == 0) {
             rflags |= RES_FLAG_DISC_VALID;
         }
-        hs_prof_end(HS_REGION_DISC);
+        tiku_prof_end(HS_REGION_DISC);
     }
     if (!(hs.cfg.flags & CFG_FLAG_FEATURES)) {
         n_feat = 0U;
     }
-    hs_prof_on = 0U;
+    tiku_prof_enable(0);
 
     if (hs.tx_busy) {
         hs_send_error(hs.seq, ERR_INTERNAL, HS_FAULT_TX_BUSY);
@@ -1105,7 +1066,7 @@ static void hs_on_timer(tiku_event_data_t data) {
         return;
     }
     hs.npu_dead = 1U;
-    hs_prof_on = 0U;
+    tiku_prof_enable(0);
     hs_send_error(hs.seq, ERR_INTERNAL, HS_FAULT_NPU_TIMEOUT);
     hs_enter_idle();
 }

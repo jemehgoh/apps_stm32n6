@@ -38,6 +38,7 @@ enum { ST_IDLE = 0, ST_RX_TENSOR = 1, ST_RUN = 2 };
 #define BUILD_FLAG_PROFILING (1u << 0)
 #define BUILD_FLAG_DISC      (1u << 1)
 #define BUILD_FLAG_HARNESS   (1u << 2)
+#define BUILD_FLAG_IRQ_COUNTED (1u << 3)  /* timing_t.irq_npu is counted */
 
 #define PACKED __attribute__((packed))
 
