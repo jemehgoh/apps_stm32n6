@@ -1,0 +1,160 @@
+/* harness_proto.h: serial harness wire format, protocol version 1.
+ *
+ * Little-endian, packed.  This header is the single source of truth for the
+ * protocol (harness_protocol.md, Appendix A); the host codec and the .proto
+ * file mirror it.  Decode received packets by memcpy into these structs, never
+ * by casting a pointer into a receive buffer. */
+#ifndef HARNESS_PROTO_H
+#define HARNESS_PROTO_H
+
+#include <stdint.h>
+
+#define PROTO_MAGIC        0x4B54u   /* bytes 0x54 0x4B, "TK" */
+#define PROTO_MAGIC_B0     0x54u
+#define PROTO_MAGIC_B1     0x4Bu
+#define PROTO_VERSION      1u
+#define SEQ_UNSOLICITED    0xFFFFu
+#define MAX_CTRL_PAYLOAD   64u
+#define MAX_LOG_TEXT       240u
+#define FMT_INT8_RGB888    1u
+#define PROF_N_REGIONS     5u
+
+enum { MSG_HELLO_REQ = 0x01, MSG_CONFIG = 0x02, MSG_IMAGE_HDR = 0x03,
+       MSG_HELLO = 0x81, MSG_ACK = 0x82, MSG_READY = 0x83, MSG_RESULT = 0x84,
+       MSG_LOG = 0x8E, MSG_ERROR = 0x8F };
+
+enum { ERR_HDR_CRC = 0x01, ERR_BAD_VERSION, ERR_BAD_TYPE, ERR_BAD_STATE, ERR_BAD_LEN,
+       ERR_PAYLOAD_CRC, ERR_BAD_SHAPE, ERR_BAD_FORMAT, ERR_RX_TIMEOUT, ERR_TENSOR_CRC,
+       ERR_BAD_CONFIG, ERR_NPU_FAIL, ERR_INTERNAL };
+
+enum { ST_IDLE = 0, ST_RX_TENSOR = 1, ST_RUN = 2 };
+
+#define HDR_FLAG_BOOT        (1u << 0)
+#define CFG_FLAG_PROFILE     (1u << 0)
+#define CFG_FLAG_FEATURES    (1u << 1)
+#define CFG_FLAG_DISC        (1u << 2)
+#define RES_STATUS_TRUNC     (1u << 0)
+#define RES_FLAG_DISC_VALID  (1u << 0)
+#define BUILD_FLAG_PROFILING (1u << 0)
+#define BUILD_FLAG_DISC      (1u << 1)
+#define BUILD_FLAG_HARNESS   (1u << 2)
+
+#define PACKED __attribute__((packed))
+
+typedef struct PACKED {
+    uint16_t magic;
+    uint8_t  version;
+    uint8_t  type;
+    uint16_t seq;
+    uint16_t flags;
+    uint32_t payload_len;
+    uint32_t payload_crc;
+    uint32_t header_crc;
+} pkt_hdr_t;
+
+typedef struct PACKED {
+    uint8_t  fw_git_sha[20];
+    uint32_t model_crc;
+    uint32_t build_flags;
+    uint32_t cpu_hz;
+    uint32_t npu_hz;
+    uint16_t in_width;
+    uint16_t in_height;
+    uint8_t  in_channels;
+    uint8_t  in_format;
+    uint16_t max_det;
+    float    in_scale;
+    int32_t  in_zero_point;
+    uint32_t prof_overhead;
+    uint16_t sz_pkt_hdr;
+    uint16_t sz_img_hdr;
+    uint16_t sz_result_hdr;
+    uint16_t sz_det;
+    uint16_t n_features;
+    uint16_t n_regions;
+} hello_t;
+
+typedef struct PACKED {
+    float    score_floor_eval;
+    float    score_floor_deploy;
+    float    nms_iou;
+    uint16_t max_det;
+    uint16_t flags;
+    uint32_t rx_timeout_ms;
+} config_t;
+
+typedef struct PACKED {
+    uint8_t  acked_type;
+    uint8_t  reserved;
+    uint16_t status;
+} ack_t;
+
+typedef struct PACKED {
+    uint32_t image_id;
+    uint16_t width;
+    uint16_t height;
+    uint8_t  channels;
+    uint8_t  format;
+    uint16_t reserved;
+    uint32_t tensor_len;
+    uint32_t tensor_crc;
+} img_hdr_t;
+
+typedef struct PACKED {
+    uint32_t image_id;
+    uint32_t tensor_len;
+} ready_t;
+
+typedef struct PACKED {
+    uint32_t cpu_hz;
+    uint32_t npu_hz;
+    uint32_t cyc[PROF_N_REGIONS];
+    uint32_t tim_npu;
+    uint32_t tim_hz;
+    uint16_t irq_npu;
+    uint16_t valid;
+} timing_t;
+
+typedef struct PACKED {
+    uint32_t image_id;
+    uint16_t status;
+    uint16_t n_det;
+    uint16_t n_features;
+    uint16_t flags;
+    float    disc_score;
+    timing_t timing;
+} result_hdr_t;
+
+typedef struct PACKED {
+    float    x1, y1, x2, y2;
+    float    score;
+    uint16_t cls;
+    uint16_t reserved;
+} det_t;
+
+typedef struct PACKED {
+    uint16_t code;
+    uint8_t  state;
+    uint8_t  reserved;
+    uint32_t detail;
+} error_t;
+
+typedef struct PACKED {
+    uint8_t  level;
+    uint8_t  reserved[3];
+    /* followed by up to MAX_LOG_TEXT bytes of UTF-8, not NUL-terminated */
+} log_hdr_t;
+
+_Static_assert(sizeof(pkt_hdr_t)    == 20, "pkt_hdr_t");
+_Static_assert(sizeof(hello_t)      == 68, "hello_t");
+_Static_assert(sizeof(config_t)     == 20, "config_t");
+_Static_assert(sizeof(ack_t)        ==  4, "ack_t");
+_Static_assert(sizeof(img_hdr_t)    == 20, "img_hdr_t");
+_Static_assert(sizeof(ready_t)      ==  8, "ready_t");
+_Static_assert(sizeof(timing_t)     == 40, "timing_t");
+_Static_assert(sizeof(result_hdr_t) == 56, "result_hdr_t");
+_Static_assert(sizeof(det_t)        == 24, "det_t");
+_Static_assert(sizeof(error_t)      ==  8, "error_t");
+_Static_assert(sizeof(log_hdr_t)    ==  4, "log_hdr_t");
+
+#endif /* HARNESS_PROTO_H */
