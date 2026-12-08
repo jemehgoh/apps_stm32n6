@@ -50,6 +50,7 @@
 #include <drivers/stm32n6/imx335/tiku_stm32n6570_imx335.h>
 
 #include <interfaces/npu/tiku_npu.h>
+#include <kernel/timers/tiku_cycles.h>
 
 #include <arch/stm32n6/tiku_cache_arch.h>
 #include <arch/stm32n6/tiku_cpu_common.h>
@@ -625,16 +626,17 @@ static struct {
     size_t out_bytes[TIKU_NPU_MODEL_MAX_IO];
 } edge_nn;
 
-static unsigned long edge_cycles_per_ms = 1UL;
-
 static uint32_t edge_cycles(void) {
-    return TIKU_REG32(STM32N6_DWT_CYCCNT);
+    return tiku_cycles_now();
 }
 
-/* Tenths of a millisecond. */
+/* Tenths of a millisecond, at the kernel's measured cycle rate. */
 static unsigned long edge_cycles_to_ms10(uint32_t cycles) {
-    return (unsigned long)(((unsigned long long)cycles * 10ULL) /
-                           edge_cycles_per_ms);
+    uint32_t hz = tiku_cycles_hz();
+
+    return hz != 0U ? (unsigned long)(((unsigned long long)cycles * 10000ULL) /
+                                      hz)
+                    : 0UL;
 }
 
 static size_t edge_elem_size(uint8_t type) {
@@ -1145,8 +1147,6 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     static int finished;
     static tiku_clock_time_t t_prev;
     static tiku_clock_time_t t_tick;
-    static tiku_clock_time_t t_cal;
-    static uint32_t cyc_cal;
     static uint32_t cyc_npu;
     static unsigned long dt_ms;
     static unsigned long dt_min;
@@ -1255,25 +1255,13 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                 __DATE__, __TIME__, (unsigned)EDGE_RUN_COUNT,
                 (unsigned)EDGE_PERIOD_S);
 
-    /* Let the stream settle with the events being consumed. The settle time
-     * also calibrates the cycle counter against the kernel clock. */
-    t_cal = tiku_clock_time();
-    cyc_cal = edge_cycles();
+    /* Let the stream settle with the events being consumed. */
     tiku_timer_set_event(&edge_timer, SETTLE_TICKS);
     do {
         TIKU_PROCESS_WAIT_EVENT();
     } while (ev != TIKU_EVENT_TIMER);
-    {
-        unsigned long ms = TICKS_TO_MS(tiku_clock_time() - t_cal);
-
-        if (ms != 0UL) {
-            edge_cycles_per_ms = (unsigned long)(edge_cycles() - cyc_cal) / ms;
-        }
-        if (edge_cycles_per_ms == 0UL) {
-            edge_cycles_per_ms = 1UL;
-        }
-        TIKU_PRINTF("edge: cpu cycles per ms=%lu\n", edge_cycles_per_ms);
-    }
+    TIKU_PRINTF("edge: cpu cycles per ms=%lu\n",
+                (unsigned long)(tiku_cycles_hz() / 1000U));
 
     t_prev = tiku_clock_time();
     tiku_timer_set_event(&edge_timer, EDGE_PERIOD_S * TIKU_CLOCK_SECOND);
