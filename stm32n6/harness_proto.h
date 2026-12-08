@@ -1,4 +1,4 @@
-/* harness_proto.h: serial harness wire format, protocol version 1.
+/* harness_proto.h: serial harness wire format, protocol version 2.
  *
  * Little-endian, packed.  This header is the single source of truth for the
  * protocol (harness_protocol.md, Appendix A); the host codec and the .proto
@@ -12,11 +12,11 @@
 #define PROTO_MAGIC        0x4B54u   /* bytes 0x54 0x4B, "TK" */
 #define PROTO_MAGIC_B0     0x54u
 #define PROTO_MAGIC_B1     0x4Bu
-#define PROTO_VERSION      1u
+#define PROTO_VERSION      2u   /* 2: planar (CHW) tensor */
 #define SEQ_UNSOLICITED    0xFFFFu
 #define MAX_CTRL_PAYLOAD   64u
 #define MAX_LOG_TEXT       240u
-#define FMT_INT8_RGB888    1u
+#define FMT_INT8_RGB_PLANAR 1u  /* int8, R, G, B planes */
 #define PROF_N_REGIONS     5u
 
 enum { MSG_HELLO_REQ = 0x01, MSG_CONFIG = 0x02, MSG_IMAGE_HDR = 0x03,

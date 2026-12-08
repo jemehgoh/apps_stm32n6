@@ -1,6 +1,7 @@
 /* STM32N6570-DK serial harness: the edge pipeline fed by a host over the
  * ST-LINK virtual COM port, as specified in harness_protocol.md (protocol
- * version 1).  The host sends one int8 RGB888 tensor at a time; the board runs
+ * version 2).  The host sends one int8 planar RGB tensor at a time, in the
+ * model's own input layout; the board runs
  * the NPU, the COCO decoder and NMS (and, later, the features and the
  * discriminator) and returns detections and DWT cycle counts.
  *
@@ -27,11 +28,10 @@
  * the RX DMA writes it, a second DMA feeds it to the CRC peripheral, and the
  * NPU reads it.  Its D-cache lines are cleaned and invalidated once, at boot.
  *
- * STATUS: skeleton.  The protocol layer (framing, validation, the state
- * machine, the replies) is complete.  The hardware layer, the hs_hw_* functions
- * and the hs_*_isr handlers, are stubs marked TODO: USART1 needs RTO/DMA
- * register definitions and an NVIC vector, and the RX, TX and CRC DMA channels
- * need their request numbers, linked lists and vectors.
+ * STATUS: the protocol layer (framing, validation, the state machine, the
+ * replies) is complete.  The hardware layer is in harness_hw.c: UART set-up
+ * and the TX DMA work; reception, the tensor RX DMA and the CRC DMA are stubs
+ * marked TODO there.
  *
  * Timing comes from the kernel profiler (kernel/timers/tiku_prof.h, built
  * with TIKU_PROF_ENABLE=1, which the harness build sets).  The NPU driver
@@ -49,6 +49,7 @@
 #if defined(TIKU_APP_STM32N6570_DK_HARNESS)
 
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <interfaces/npu/tiku_npu.h>
@@ -61,6 +62,7 @@
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
 
 #include "edge_postprocess.h"
+#include "harness_hw.h"
 #include "harness_proto.h"
 #include "harness_timing.h"
 
@@ -121,36 +123,6 @@ _Static_assert(HS_MAX_DET >= 1 && HS_MAX_DET + 1 <= EDGE_PP_MAX_OUT,
 #define HS_TX_MAX               (HS_HDR_SIZE + \
                                  (HS_RESULT_MAX > HS_SMALL_MAX ? \
                                   HS_RESULT_MAX : HS_SMALL_MAX))
-
-/* Fault codes, sent as ERROR(INTERNAL).detail. */
-#define HS_FAULT_USART_ORE      0x0001UL
-#define HS_FAULT_USART_FE       0x0002UL
-#define HS_FAULT_USART_NE       0x0003UL
-#define HS_FAULT_DMA_RX         0x0010UL
-#define HS_FAULT_DMA_CRC        0x0011UL
-#define HS_FAULT_DMA_TX         0x0012UL
-#define HS_FAULT_CRC_START      0x0020UL
-#define HS_FAULT_TX_BUSY        0x0021UL
-#define HS_FAULT_NPU_TIMEOUT    0x0030UL
-#define HS_FAULT_NPU_DEAD       0x0031UL
-
-/*---------------------------------------------------------------------------*/
-/* Events                                                                    */
-/*---------------------------------------------------------------------------*/
-
-/* Private to this process.  TIKU_EVENT_USER + 1 is skipped: the DCMIPP driver
- * broadcasts it. */
-#define HS_EV_RX_GAP            ((tiku_event_t)(TIKU_EVENT_USER + 0x10U))
-#define HS_EV_TENSOR_DONE       ((tiku_event_t)(TIKU_EVENT_USER + 0x11U))
-#define HS_EV_CRC_DONE          ((tiku_event_t)(TIKU_EVENT_USER + 0x12U))
-#define HS_EV_TX_DONE           ((tiku_event_t)(TIKU_EVENT_USER + 0x13U))
-#define HS_EV_FAULT             ((tiku_event_t)(TIKU_EVENT_USER + 0x14U))
-
-/* hs_irq_pending bits: completions whose post failed, replayed on POLL. */
-#define HS_PEND_RX_GAP          (1UL << 0)
-#define HS_PEND_TENSOR_DONE     (1UL << 1)
-#define HS_PEND_CRC_DONE        (1UL << 2)
-#define HS_PEND_TX_DONE         (1UL << 3)
 
 TIKU_PROCESS(harness_process, "N6 harness");
 
@@ -269,130 +241,21 @@ static void hs_prof_snapshot(timing_t *out) {
 }
 
 /*---------------------------------------------------------------------------*/
-/* Hardware layer (TODO: all stubs)                                          */
+/* ISR helpers (declared in harness_hw.h)                                    */
 /*---------------------------------------------------------------------------*/
 
-/* USART1 is the ST-LINK VCP (also the boot console, at TIKU_BOARD_UART_BAUD).
- * Registers this needs and the regs header lacks: RTOR (0x14), CR1.RTOIE and
- * RXFNEIE, CR2.RTOEN, CR3.DMAR/DMAT/EIE, ISR.RTOF/FE/NE, ICR.RTOCF/FECF/NECF,
- * and STM32N6_IRQ_USART1 with a weak tiku_stm32n6_usart1_isr in
- * tiku_crt_early.c.
- *
- * DMA: three channels (RX, TX, CRC) besides ch0, which tiku_dma_arch owns.
- * HPDMA1 needs SECCFGR/CIDCFGR set up as tiku_dma_arch.c does (secure, CID 1).
- * A block moves at most 65535 bytes (BR1.BNDT is 16 bits), so the RX and CRC
- * transfers are linked lists of ceil(len / 65532) nodes, with the
- * transfer-complete interrupt on the last node only. */
-
-/* 921600 8N1, no flow control, FIFO on; error interrupts on. */
-static void hs_hw_uart_init(uint32_t baud) {
-    (void)baud;     /* TODO */
-}
-
-/* Receiver timeout, in milliseconds: RTOR = ms * baud / 1000 bit times. */
-static void hs_hw_uart_set_rto(uint32_t ms) {
-    (void)ms;       /* TODO: RTOR = (uint32_t)((uint64_t)ms * HS_BAUD / 1000) */
-}
-
-/* IDLE reception: RE on, RXFNE interrupt into hs_ring, RTO interrupt on. */
-static void hs_hw_rx_ring_start(void) {
-    /* TODO: drain RDR, clear ORE/FE/NE/RTOF, RE = 1, RXFNEIE = 1, RTOIE = 1 */
-}
-
-/* Stop IDLE reception (RXFNE interrupt off).  RE and RTO stay on. */
-static void hs_hw_rx_ring_stop(void) {
-    /* TODO: RXFNEIE = 0 */
-}
-
-/* Arm the RX DMA: USART1 RDR -> dst, len bytes, then CR3.DMAR = 1.  RTO stays
- * on as the gap-between-bytes timeout.  Returns 0 or a negative code. */
-static int hs_hw_rx_tensor_arm(void *dst, uint32_t len) {
-    (void)dst;
-    (void)len;
-    return 0;       /* TODO */
-}
-
-/* Bytes the RX DMA has still to write (0 once it is complete). */
-static uint32_t hs_hw_rx_tensor_remaining(void) {
-    return 0U;      /* TODO: remaining BNDT of the current node + later nodes */
-}
-
-/* Abort the RX DMA (suspend, then reset the channel); CR3.DMAR = 0. */
-static void hs_hw_rx_tensor_abort(void) {
-    /* TODO */
-}
-
-/* RUN: receiver off (RE = 0, RTOIE = 0, DMAR = 0), so no UART interrupt
- * reaches the timed regions. */
-static void hs_hw_rx_disable(void) {
-    /* TODO */
-}
-
-/* Start the TX DMA: buf -> USART1 TDR, len bytes (len < 64 KB, one block). */
-static int hs_hw_tx_start(const void *buf, uint32_t len) {
-    (void)buf;
-    (void)len;
-    return 0;       /* TODO */
-}
-
-/* Reset the CRC peripheral (CRC-32, REV_IN byte, REV_OUT, INIT 0xFFFFFFFF)
- * and start the memory -> CRC_DR DMA over len bytes of src. */
-static int hs_hw_crc_dma_start(const void *src, uint32_t len) {
-    (void)src;
-    (void)len;
-    return 0;       /* TODO */
-}
-
-/* CRC_DR after the CRC DMA, before the final XOR. */
-static uint32_t hs_hw_crc_read(void) {
-    return 0U;      /* TODO */
-}
-
-/* ISR helpers: post an event, or record it for hs_on_rx_data to replay. */
-__attribute__((unused))
-static void hs_isr_post(tiku_event_t ev, uint32_t pend_bit) {
+/* Post an event, or record it for hs_on_rx_data to replay. */
+void hs_isr_post(tiku_event_t ev, uint32_t pend_bit) {
     if (!tiku_process_post(&harness_process, ev, NULL)) {
         hs_irq_pending |= pend_bit;
         tiku_process_poll(&harness_process);
     }
 }
 
-__attribute__((unused))
-static void hs_isr_fault(uint32_t code) {
+void hs_isr_fault(uint32_t code) {
     hs_fault_code = code;
     (void)tiku_process_post(&harness_process, HS_EV_FAULT,
                             (tiku_event_data_t)(uintptr_t)code);
-}
-
-/* USART1 interrupt.  TODO: wire into the vector table. */
-void hs_usart1_isr(void) {
-    /* TODO, in this order:
-     *  - FE / NE / ORE: clear, hs_isr_fault(HS_FAULT_USART_*)
-     *  - RTOF: clear, hs_isr_post(HS_EV_RX_GAP, HS_PEND_RX_GAP)
-     *  - RXFNE (IDLE only): while RXFNE, push RDR into hs_ring (count a drop
-     *    when full), then tiku_process_poll(&harness_process) */
-}
-
-/* RX DMA transfer complete (last node) or error.  TODO: wire into the vector
- * table.  On completion: RTOIE = 0 and DMAR = 0 before posting, so a receiver
- * timeout cannot follow a complete tensor. */
-void hs_dma_rx_isr(void) {
-    /* TODO: DTEF/ULEF/USEF -> hs_isr_fault(HS_FAULT_DMA_RX);
-     *       TCF -> hs_isr_post(HS_EV_TENSOR_DONE, HS_PEND_TENSOR_DONE) */
-}
-
-/* CRC DMA transfer complete or error. */
-void hs_dma_crc_isr(void) {
-    /* TODO: DTEF/ULEF/USEF -> hs_isr_fault(HS_FAULT_DMA_CRC);
-     *       TCF -> hs_isr_post(HS_EV_CRC_DONE, HS_PEND_CRC_DONE) */
-}
-
-/* TX DMA transfer complete or error.  Post on USART TC rather than DMA TC if
- * the reply must have left the shift register (it need not: the next TX DMA
- * only queues behind it). */
-void hs_dma_tx_isr(void) {
-    /* TODO: DTEF -> hs_isr_fault(HS_FAULT_DMA_TX);
-     *       TCF -> hs_isr_post(HS_EV_TX_DONE, HS_PEND_TX_DONE) */
 }
 
 /*---------------------------------------------------------------------------*/
@@ -559,7 +422,7 @@ static void hs_handle_image_hdr(uint16_t seq) {
     uint32_t h = hs.hello.in_height;
 
     memcpy(&ih, hs.pl, sizeof ih);
-    if (!hs.model_ok || ih.format != FMT_INT8_RGB888) {
+    if (!hs.model_ok || ih.format != FMT_INT8_RGB_PLANAR) {
         hs_send_error(seq, ERR_BAD_FORMAT, 0U);
         return;
     }
@@ -758,41 +621,78 @@ static uint8_t hs_hex_nibble(char c) {
     return 0U;
 }
 
-/* Bind and load the model; check it takes one int8 NHWC HxWx3 tensor and
- * gives the one int8 [1,756,85] output the decoder reads. */
+/* Why model setup failed, sent as a LOG after the boot HELLO. */
+static char hs_model_diag[MAX_LOG_TEXT];
+
+static void hs_tensor_diag(const char *what, const tiku_npu_tensor_t *t,
+                           uint32_t count) {
+    (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                   "model setup: %s rejected: count %lu type %u rank %u "
+                   "shape %lu,%lu,%lu,%lu scale %ld/1e6",
+                   what, (unsigned long)count, (unsigned)t->type,
+                   (unsigned)t->rank, (unsigned long)t->shape[0],
+                   (unsigned long)t->shape[1], (unsigned long)t->shape[2],
+                   (unsigned long)t->shape[3],
+                   (long)(t->scale * 1e6f));
+}
+
+static void hs_step_diag(const char *step, int rc) {
+    (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                   "model setup: %s returned %d", step, rc);
+}
+
+/* Bind and load the model; check it takes one int8 planar [1,3,H,W] tensor
+ * (protocol section 6.1: the RX DMA writes it straight into the input buffer)
+ * and gives the one int8 [1,756,85] output the decoder reads. */
 static int hs_model_setup(void) {
     const tiku_npu_tensor_t *t;
     int rc = tiku_npu_init();
 
     if (rc != TIKU_NPU_INIT_OK && rc != TIKU_NPU_INIT_ALREADY) {
+        hs_step_diag("tiku_npu_init", rc);
         return -1;
     }
-    if (tiku_npu_model_bind(&hs_model, HS_MODEL_PATH) != TIKU_NPU_OK ||
-        tiku_npu_model_load(&hs_model) != TIKU_NPU_OK ||
-        tiku_npu_model_io(&hs_model, &hs_io) != TIKU_NPU_OK) {
+    rc = tiku_npu_model_bind(&hs_model, HS_MODEL_PATH);
+    if (rc != TIKU_NPU_OK) {
+        hs_step_diag("tiku_npu_model_bind(" HS_MODEL_PATH ")", rc);
+        return -2;
+    }
+    rc = tiku_npu_model_load(&hs_model);
+    if (rc != TIKU_NPU_OK) {
+        hs_step_diag("tiku_npu_model_load", rc);
+        return -2;
+    }
+    rc = tiku_npu_model_io(&hs_model, &hs_io);
+    if (rc != TIKU_NPU_OK) {
+        hs_step_diag("tiku_npu_model_io", rc);
         return -2;
     }
     t = &hs_io.inputs[0];
     if (hs_io.input_count != 1U || t->type != TIKU_NPU_TENSOR_INT8 ||
-        t->rank != 4U || t->shape[0] != 1U || t->shape[3] != 3U ||
-        t->shape[1] > 0xFFFFU || t->shape[2] > 0xFFFFU) {
+        t->rank != 4U || t->shape[0] != 1U || t->shape[1] != 3U ||
+        t->shape[2] > 0xFFFFU || t->shape[3] > 0xFFFFU) {
+        hs_tensor_diag("input", t, hs_io.input_count);
         return -3;
     }
-    hs.hello.in_height = (uint16_t)t->shape[1];
-    hs.hello.in_width = (uint16_t)t->shape[2];
+    hs.hello.in_height = (uint16_t)t->shape[2];
+    hs.hello.in_width = (uint16_t)t->shape[3];
     hs.hello.in_scale = t->scale;
     hs.hello.in_zero_point = t->zero_point;
-    hs_in_bytes = t->shape[1] * t->shape[2] * 3U;
+    hs_in_bytes = 3U * t->shape[2] * t->shape[3];
 
     t = &hs_io.outputs[0];
     if (hs_io.output_count != 1U || t->type != TIKU_NPU_TENSOR_INT8 ||
         t->rank != 3U || t->shape[1] != EDGE_PP_ROWS ||
         t->shape[2] != EDGE_PP_ROW || !(t->scale > 0.0f)) {
+        hs_tensor_diag("output", t, hs_io.output_count);
         return -4;
     }
     hs_in_buf = tiku_npu_model_io_buffer(&hs_model, 0, 0U);
     hs_out_buf = tiku_npu_model_io_buffer(&hs_model, 1, 0U);
     if (hs_in_buf == NULL || hs_out_buf == NULL) {
+        (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                       "model setup: io buffer in %p out %p",
+                       hs_in_buf, hs_out_buf);
         return -5;
     }
     hs_pp_in.data = (const int8_t *)hs_out_buf;
@@ -825,7 +725,7 @@ static void hs_hello_init(void) {
     hs.hello.npu_hz = 0U;       /* TODO: read the NPU clock from RCC */
     hs.hello.in_channels = 3U;
     /* A model that failed the checks reports format 0: the host refuses it. */
-    hs.hello.in_format = hs.model_ok ? FMT_INT8_RGB888 : 0U;
+    hs.hello.in_format = hs.model_ok ? FMT_INT8_RGB_PLANAR : 0U;
     hs.hello.max_det = HS_MAX_DET;
     hs.hello.prof_overhead = tiku_prof_overhead();
     hs.hello.sz_pkt_hdr = sizeof(pkt_hdr_t);
@@ -844,6 +744,7 @@ static void hs_hello_init(void) {
  * HELLO. */
 static void hs_on_init(void) {
     int rc;
+    uint32_t fault;
 
     memset(&hs, 0, sizeof hs);
     hs.cfg.score_floor_eval = HS_DEPLOY_SCORE_FLOOR;
@@ -862,13 +763,19 @@ static void hs_on_init(void) {
     }
     hs_hello_init();
 
-    hs_hw_uart_init(HS_BAUD);
+    fault = hs_hw_uart_init(HS_BAUD);
+    if (fault != 0U) {
+        /* No link to the host: leave the code for a debugger (SWD read of
+         * hs_fault_code) and stay silent.  The host resets the board. */
+        hs_fault_code = fault;
+        return;
+    }
     hs_hw_uart_set_rto(hs.cfg.rx_timeout_ms);
     hs_enter_idle();
     hs_send(MSG_HELLO, SEQ_UNSOLICITED, HDR_FLAG_BOOT,
             &hs.hello, sizeof hs.hello);
     if (!hs.model_ok) {
-        hs_log(3U, "model setup failed");
+        hs_log(3U, hs_model_diag);
     }
 }
 
@@ -1076,6 +983,7 @@ static void hs_on_exit(void) {
     tiku_timer_stop(&hs_npu_timer);
     hs_hw_rx_tensor_abort();
     hs_hw_rx_disable();
+    hs_hw_uart_release();       /* USART1 back to the console */
     if (hs.model_ok) {
         (void)tiku_npu_model_unload(&hs_model);
     }

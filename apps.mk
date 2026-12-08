@@ -35,7 +35,8 @@ endif
 # TIKU_STM32N6_DK_HARNESS_ENABLE=1 TIKU_SHELL_ENABLE=0.
 ifeq ($(TIKU_BOARD_DEFINE),$(BOARD_DEFINE_stm32n6570_dk))
 ifeq ($(TIKU_STM32N6_DK_HARNESS_ENABLE),1)
-APPL_SRCS += apps/stm32n6/stm32n6570_dk_harness.c apps/stm32n6/edge_postprocess.c
+APPL_SRCS += apps/stm32n6/stm32n6570_dk_harness.c apps/stm32n6/harness_hw.c
+APPL_SRCS += apps/stm32n6/edge_postprocess.c
 APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_HARNESS=1
 APPL_CFLAGS += -DHS_GIT_SHA=\"$(shell git rev-parse HEAD 2>/dev/null)\"
 endif

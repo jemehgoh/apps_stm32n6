@@ -1,0 +1,98 @@
+/* STM32N6570-DK serial harness: hardware layer (USART1, HPDMA1, CRC).
+ *
+ * harness_hw.c drives the peripherals; stm32n6570_dk_harness.c holds the
+ * protocol and the process.  The ISRs here report to the process through
+ * hs_isr_post() and hs_isr_fault(), which the protocol file defines.
+ *
+ * USART1 is non-secure at boot, the console's state.  hs_hw_uart_init() makes
+ * it secure and privileged in RIFSC so the HPDMA1 channels, which issue secure
+ * transactions, can reach it, and hs_hw_uart_release() hands it back. */
+#ifndef HARNESS_HW_H_
+#define HARNESS_HW_H_
+
+#include <stdint.h>
+
+#include "tiku.h"
+
+/*---------------------------------------------------------------------------*/
+/* Fault codes, sent as ERROR(INTERNAL).detail                               */
+/*---------------------------------------------------------------------------*/
+
+#define HS_FAULT_USART_ORE      0x0001UL
+#define HS_FAULT_USART_FE       0x0002UL
+#define HS_FAULT_USART_NE       0x0003UL
+#define HS_FAULT_USART_SECURE   0x0004UL    /* RIFSC refused the secure setup */
+#define HS_FAULT_DMA_RX         0x0010UL
+#define HS_FAULT_DMA_CRC        0x0011UL
+#define HS_FAULT_DMA_TX         0x0012UL
+#define HS_FAULT_CRC_START      0x0020UL
+#define HS_FAULT_TX_BUSY        0x0021UL
+#define HS_FAULT_NPU_TIMEOUT    0x0030UL
+#define HS_FAULT_NPU_DEAD       0x0031UL
+
+/*---------------------------------------------------------------------------*/
+/* Events                                                                    */
+/*---------------------------------------------------------------------------*/
+
+/* Private to harness_process.  TIKU_EVENT_USER + 1 is skipped: the DCMIPP
+ * driver broadcasts it. */
+#define HS_EV_RX_GAP            ((tiku_event_t)(TIKU_EVENT_USER + 0x10U))
+#define HS_EV_TENSOR_DONE       ((tiku_event_t)(TIKU_EVENT_USER + 0x11U))
+#define HS_EV_CRC_DONE          ((tiku_event_t)(TIKU_EVENT_USER + 0x12U))
+#define HS_EV_TX_DONE           ((tiku_event_t)(TIKU_EVENT_USER + 0x13U))
+#define HS_EV_FAULT             ((tiku_event_t)(TIKU_EVENT_USER + 0x14U))
+
+/* hs_irq_pending bits: completions whose post failed, replayed on POLL. */
+#define HS_PEND_RX_GAP          (1UL << 0)
+#define HS_PEND_TENSOR_DONE     (1UL << 1)
+#define HS_PEND_CRC_DONE        (1UL << 2)
+#define HS_PEND_TX_DONE         (1UL << 3)
+
+/* NVIC priority of every harness interrupt.  One level for all of them, the
+ * level every kernel IRQ uses too, so no harness ISR preempts another. */
+#define HS_IRQ_PRIO             0U
+
+/*---------------------------------------------------------------------------*/
+/* Called from the ISRs; defined in stm32n6570_dk_harness.c                  */
+/*---------------------------------------------------------------------------*/
+
+/* Post ev to the harness, or record pend_bit for hs_on_rx_data to replay. */
+void hs_isr_post(tiku_event_t ev, uint32_t pend_bit);
+
+/* Record a fault and post HS_EV_FAULT. */
+void hs_isr_fault(uint32_t code);
+
+/*---------------------------------------------------------------------------*/
+/* Hardware layer                                                            */
+/*---------------------------------------------------------------------------*/
+
+/* USART1 secure, baud 8N1 with the FIFO, TX DMA channel ready.  Returns 0, or
+ * an HS_FAULT_* code if USART1 could not be made secure (nothing is sent). */
+uint32_t hs_hw_uart_init(uint32_t baud);
+
+/* Undo hs_hw_uart_init: channels and interrupts off, USART1 non-secure. */
+void hs_hw_uart_release(void);
+
+/* Receiver timeout, in milliseconds. */
+void hs_hw_uart_set_rto(uint32_t ms);
+
+/* IDLE reception into the ring: start, stop. */
+void hs_hw_rx_ring_start(void);
+void hs_hw_rx_ring_stop(void);
+
+/* RX DMA of the tensor: arm, bytes still to come, abort; receiver off. */
+int hs_hw_rx_tensor_arm(void *dst, uint32_t len);
+uint32_t hs_hw_rx_tensor_remaining(void);
+void hs_hw_rx_tensor_abort(void);
+void hs_hw_rx_disable(void);
+
+/* TX DMA of one packet.  Returns 0, or -1 if len is out of range or a
+ * transfer is still running. */
+int hs_hw_tx_start(const void *buf, uint32_t len);
+
+/* CRC of the tensor by DMA: start, then read CRC_DR once HS_EV_CRC_DONE
+ * arrives. */
+int hs_hw_crc_dma_start(const void *src, uint32_t len);
+uint32_t hs_hw_crc_read(void);
+
+#endif /* HARNESS_HW_H_ */
