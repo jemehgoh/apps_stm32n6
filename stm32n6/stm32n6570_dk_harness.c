@@ -860,6 +860,9 @@ static void hs_on_rx_gap(void) {
         hs_parser_reset();
         break;
     case ST_RX_TENSOR:
+        if (!hs_hw_rx_gap_fresh()) {
+            break;          /* queued before this transfer was armed */
+        }
         remaining = hs_hw_rx_tensor_remaining();
         if (remaining == 0U) {
             break;          /* complete: HS_EV_TENSOR_DONE is on its way */
@@ -875,7 +878,7 @@ static void hs_on_rx_gap(void) {
 
 /* HS_EV_TENSOR_DONE: the tensor is in SRAM.  Receiver off, CRC DMA on. */
 static void hs_on_tensor_done(void) {
-    if (hs.state != ST_RX_TENSOR) {
+    if (hs.state != ST_RX_TENSOR || !hs_hw_rx_tensor_complete()) {
         return;             /* stale: the transfer was aborted */
     }
     hs_hw_rx_disable();

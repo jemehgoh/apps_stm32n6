@@ -102,6 +102,12 @@ uint32_t hs_hw_rx_tensor_remaining(void);
 void hs_hw_rx_tensor_abort(void);
 void hs_hw_rx_disable(void);
 
+/* Has the RX DMA finished the tensor?  Has the receiver timed out since the
+ * transfer was armed?  Both guard against events left over from an earlier
+ * transfer. */
+int hs_hw_rx_tensor_complete(void);
+int hs_hw_rx_gap_fresh(void);
+
 /* HPDMA1 linked lists and the CRC unit (R4).  Creates the node pool on
  * tiku_mem_pool_create, builds the receive and CRC lists for tensor_len bytes,
  * makes the CRC unit secure (undone by hs_hw_uart_release) and sets up

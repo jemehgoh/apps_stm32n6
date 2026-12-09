@@ -17,8 +17,12 @@
  * tiku_pool_t; the addresses carry on from block to block.  The lists are
  * built once, at init: nothing is allocated per image or in an ISR.
  *
- * STATUS: R4.  UART set-up, the TX channel, IDLE reception and the CRC DMA
- * work; the tensor RX DMA (R5) is still a stub marked TODO. */
+ * Tensor reception: channel 1 moves USART1 RDR into the NPU input buffer over
+ * the receive list (CR3.DMAR); the receiver timeout (RTO) stays on as the gap
+ * between bytes.  The channel ISR turns RTO and DMAR off on completion, before
+ * it posts, so a timeout cannot follow a complete tensor.
+ *
+ * STATUS: R5.  Everything the protocol needs is in place. */
 #include "tiku.h"
 
 #if defined(TIKU_APP_STM32N6570_DK_HARNESS)
@@ -67,6 +71,11 @@
 #define HS_SRAM_BASE        0x34000000UL        /* AXISRAM, secure alias */
 #define HS_SRAM_END         0x34400000UL
 
+/* RX channel bus ports: RDR on port 1, the tensor buffer on port 0. */
+#ifndef HS_RX_PORTS
+#define HS_RX_PORTS     STM32N6_GPDMA_TR1_SAP
+#endif
+
 #define HS_DMA_ERRORS   (STM32N6_GPDMA_SR_DTEF | STM32N6_GPDMA_SR_ULEF | \
                          STM32N6_GPDMA_SR_USEF)
 #define HS_DMA_IRQS     (STM32N6_GPDMA_CR_TCIE | STM32N6_GPDMA_CR_DTEIE | \
@@ -103,13 +112,20 @@ static hs_dma_list_t hs_list_rx;        /* tensor RX (R5) */
 static hs_dma_list_t hs_list_crc;       /* tensor CRC */
 static hs_dma_list_t hs_list_tmp;       /* self-test lists */
 static uint8_t       hs_dma_ready;
-static uint8_t       hs_crc_chan_up;    /* channel 3 set up and IRQ on */
+static uint8_t       hs_dma_chan_up;    /* channels 1 and 3 set up, IRQs on */
 
 /* IDLE receive ring: the USART ISR writes head, the process writes tail. */
 static volatile uint8_t  hs_ring[HS_RING_SIZE];
 static volatile uint16_t hs_ring_head;
 static volatile uint16_t hs_ring_tail;
 static volatile uint32_t hs_ring_drops;     /* bytes lost to a full ring */
+
+/* Tensor RX state.  Phase: 0 idle or aborted, 1 DMA armed, 2 complete.  The ISR
+ * counts every receiver timeout; arm notes the count, so a gap is "fresh" only
+ * if one fired after the transfer was armed. */
+static volatile uint8_t  hs_rx_phase;
+static volatile uint32_t hs_rto_count;
+static uint32_t          hs_rx_gap_mark;
 
 /*---------------------------------------------------------------------------*/
 /* Helpers                                                                   */
@@ -287,10 +303,13 @@ static uint32_t hs_list_build(hs_dma_list_t *l, uint32_t len) {
 /* Undo hs_hw_dma_init; safe to repeat. */
 static void hs_dma_teardown(void) {
     hs_dma_ready = 0U;
-    if (hs_crc_chan_up) {
+    if (hs_dma_chan_up) {
+        hs_nvic_disable(STM32N6_IRQ_GPDMA1_CH(HS_CH_RX));
         hs_nvic_disable(STM32N6_IRQ_GPDMA1_CH(HS_CH_CRC));
+        hs_dma_channel_stop(HS_CH_RX);
         hs_dma_channel_stop(HS_CH_CRC);
-        hs_crc_chan_up = 0U;
+        hs_dma_chan_up = 0U;
+        hs_rx_phase = 0U;
     }
     hs_list_free(&hs_list_tmp);
     hs_list_free(&hs_list_rx);
@@ -333,9 +352,11 @@ uint32_t hs_hw_dma_init(uint32_t tensor_len) {
     if (fault == 0U) {
         TIKU_REG32(STM32N6_RCC_AHB4ENR) |= STM32N6_RCC_AHB4ENR_CRC;
         (void)TIKU_REG32(STM32N6_RCC_AHB4ENR);
+        hs_dma_channel_setup(HS_CH_RX);
         hs_dma_channel_setup(HS_CH_CRC);
+        hs_nvic_enable(STM32N6_IRQ_GPDMA1_CH(HS_CH_RX));
         hs_nvic_enable(STM32N6_IRQ_GPDMA1_CH(HS_CH_CRC));
-        hs_crc_chan_up = 1U;
+        hs_dma_chan_up = 1U;
         fault = hs_list_build(&hs_list_rx, tensor_len);
     }
     if (fault == 0U) {
@@ -447,7 +468,9 @@ void hs_hw_uart_set_rto(uint32_t ms) {
 void hs_hw_rx_ring_start(void) {
     const uint32_t irqs = STM32N6_USART_CR1_RXFNEIE | STM32N6_USART_CR1_RTOIE;
 
+    tiku_atomic_enter();
     TIKU_REG32(STM32N6_USART_CR1(HS_UART)) &= ~irqs;
+    tiku_atomic_exit();
     for (unsigned long spins = HS_SPINS; spins > 0UL; --spins) {
         if ((TIKU_REG32(STM32N6_USART_ISR(HS_UART)) &
              STM32N6_USART_ISR_RXFNE) == 0UL) {
@@ -456,13 +479,17 @@ void hs_hw_rx_ring_start(void) {
         (void)TIKU_REG32(STM32N6_USART_RDR(HS_UART));
     }
     TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = HS_USART_RXCLEAR;
+    tiku_atomic_enter();
     TIKU_REG32(STM32N6_USART_CR1(HS_UART)) |=
         STM32N6_USART_CR1_RE | irqs;
+    tiku_atomic_exit();
 }
 
 /* Stop IDLE reception (RXFNE interrupt off).  RE and RTO stay on. */
 void hs_hw_rx_ring_stop(void) {
+    tiku_atomic_enter();
     TIKU_REG32(STM32N6_USART_CR1(HS_UART)) &= ~STM32N6_USART_CR1_RXFNEIE;
+    tiku_atomic_exit();
 }
 
 /* Take the oldest byte from the ring, or return 0 when it is empty. */
@@ -486,33 +513,120 @@ uint32_t hs_hw_rx_drops(void) {
     return hs_ring_drops;
 }
 
-/* Arm the RX DMA: USART1 RDR -> dst, len bytes, then CR3.DMAR = 1.  RTO stays
- * on as the gap-between-bytes timeout.  Returns 0 or a negative code. */
+/* Arm the RX DMA: USART1 RDR -> dst over the receive list, then CR3.DMAR = 1.
+ * RTO stays on as the gap-between-bytes timeout.  Returns 0, or -1 if the DMA
+ * setup failed, len is not the tensor length or the channel is busy. */
 int hs_hw_rx_tensor_arm(void *dst, uint32_t len) {
-    (void)dst;
-    (void)len;
-    /* TODO (R5).  Until then refuse: the harness answers IMAGE_HDR with
-     * ERROR(INTERNAL) and stays in IDLE, instead of waiting for a DMA that
-     * was never started. */
-    return -1;
+    const uint32_t ch = HS_CH_RX;
+
+    if (!hs_dma_ready || !hs_uart_secure || len != hs_list_rx.len) {
+        return -1;
+    }
+    if (TIKU_REG32(STM32N6_GPDMA_CR(ch)) & STM32N6_GPDMA_CR_EN) {
+        return -1;
+    }
+    /* The host waits for READY before it sends: whatever the receiver holds
+     * now is junk, and would shift the whole tensor. */
+    for (unsigned long spins = HS_SPINS; spins > 0UL; --spins) {
+        if ((TIKU_REG32(STM32N6_USART_ISR(HS_UART)) &
+             STM32N6_USART_ISR_RXFNE) == 0UL) {
+            break;
+        }
+        (void)TIKU_REG32(STM32N6_USART_RDR(HS_UART));
+    }
+    TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = HS_USART_RXCLEAR;
+
+    TIKU_REG32(STM32N6_GPDMA_FCR(ch)) = STM32N6_GPDMA_FCR_ALL;
+    TIKU_REG32(STM32N6_GPDMA_TR1(ch)) =
+        (STM32N6_GPDMA_DW_BYTE << STM32N6_GPDMA_TR1_SDW_POS) |
+        (STM32N6_GPDMA_DW_BYTE << STM32N6_GPDMA_TR1_DDW_POS) |
+        STM32N6_GPDMA_TR1_DINC |
+        STM32N6_GPDMA_TR1_SSEC | STM32N6_GPDMA_TR1_DSEC |
+        HS_RX_PORTS;
+    TIKU_REG32(STM32N6_GPDMA_TR2(ch)) =
+        STM32N6_HPDMA1_REQ_USART1_RX | STM32N6_GPDMA_TR2_TCEM_LAST_LLI;
+    TIKU_REG32(STM32N6_GPDMA_BR1(ch)) = hs_list_rx.first;
+    TIKU_REG32(STM32N6_GPDMA_SAR(ch)) = (uint32_t)STM32N6_USART_RDR(HS_UART);
+    TIKU_REG32(STM32N6_GPDMA_DAR(ch)) = (uint32_t)(uintptr_t)dst;
+    TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = hs_list_rx.head_base;
+    TIKU_REG32(STM32N6_GPDMA_LLR(ch)) = hs_list_rx.head_llr;
+    hs_rx_gap_mark = hs_rto_count;
+    hs_rx_phase = 1U;
+    TIKU_REG32(STM32N6_GPDMA_CR(ch)) = (3UL << STM32N6_GPDMA_CR_PRIO_POS) |
+                                       HS_DMA_IRQS | STM32N6_GPDMA_CR_EN;
+    tiku_atomic_enter();
+    TIKU_REG32(STM32N6_USART_CR3(HS_UART)) |= STM32N6_USART_CR3_DMAR;
+    tiku_atomic_exit();
+    return 0;
 }
 
-/* Bytes the RX DMA has still to write (0 once it is complete). */
+/* Bytes the RX DMA has still to write: what is left of the current block plus
+ * every block after it.  LLR holds the next node to load, so the nodes from
+ * that one on are not started.  LLR is read twice: a block boundary between
+ * the reads would pair a stale BNDT with a fresh LLR.  0 once complete. */
 uint32_t hs_hw_rx_tensor_remaining(void) {
-    return 0U;      /* TODO: remaining BNDT of the current node + later nodes */
+    const uint32_t ch = HS_CH_RX;
+    uint32_t llr;
+    uint32_t rem;
+
+    if (hs_rx_phase != 1U) {
+        return 0U;
+    }
+    do {
+        llr = TIKU_REG32(STM32N6_GPDMA_LLR(ch));
+        rem = TIKU_REG32(STM32N6_GPDMA_BR1(ch)) & STM32N6_GPDMA_BR1_BNDT_MSK;
+        if (llr & STM32N6_GPDMA_LLR_ULL) {
+            unsigned j = 0U;
+
+            while (j < hs_list_rx.n &&
+                   ((uint32_t)(uintptr_t)hs_list_rx.node[j] &
+                    STM32N6_GPDMA_LLR_LA_MSK) !=
+                       (llr & STM32N6_GPDMA_LLR_LA_MSK)) {
+                ++j;
+            }
+            for (; j < hs_list_rx.n; ++j) {
+                rem += hs_list_rx.node[j]->br1;
+            }
+        }
+    } while (TIKU_REG32(STM32N6_GPDMA_LLR(ch)) != llr);
+    return rem;
+}
+
+/* The tensor is in memory: the DMA ran to the end of its last block. */
+int hs_hw_rx_tensor_complete(void) {
+    return hs_rx_phase == 2U;
+}
+
+/* Has the receiver timed out since the transfer was armed?  A gap event
+ * queued before then belongs to an earlier packet. */
+int hs_hw_rx_gap_fresh(void) {
+    return hs_rto_count != hs_rx_gap_mark;
 }
 
 /* Abort the RX DMA (suspend, then reset the channel); CR3.DMAR = 0. */
 void hs_hw_rx_tensor_abort(void) {
-    /* TODO */
+    if (!hs_uart_secure) {
+        return;
+    }
+    tiku_atomic_enter();
+    TIKU_REG32(STM32N6_USART_CR3(HS_UART)) &= ~STM32N6_USART_CR3_DMAR;
+    tiku_atomic_exit();
+    hs_dma_channel_stop(HS_CH_RX);
+    hs_rx_phase = 0U;
 }
 
-/* RUN: receiver off (RE = 0, RXFNEIE = 0, RTOIE = 0), so no UART interrupt
- * reaches the timed regions.  TODO (R5): also CR3.DMAR = 0. */
+/* RUN: receiver off (RE = 0, RXFNEIE = 0, RTOIE = 0, DMAR = 0), so no UART
+ * interrupt reaches the timed regions. */
 void hs_hw_rx_disable(void) {
+    if (!hs_uart_secure) {
+        return;
+    }
+    tiku_atomic_enter();
     TIKU_REG32(STM32N6_USART_CR1(HS_UART)) &=
         ~(STM32N6_USART_CR1_RE | STM32N6_USART_CR1_RXFNEIE |
           STM32N6_USART_CR1_RTOIE);
+    TIKU_REG32(STM32N6_USART_CR3(HS_UART)) &= ~STM32N6_USART_CR3_DMAR;
+    tiku_atomic_exit();
     TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = STM32N6_USART_ICR_RTOCF;
 }
 
@@ -689,16 +803,31 @@ void tiku_stm32n6_usart1_isr(void) {
 
     if ((cr1 & STM32N6_USART_CR1_RTOIE) && (isr & STM32N6_USART_ISR_RTOF)) {
         TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = STM32N6_USART_ICR_RTOCF;
+        ++hs_rto_count;
         hs_isr_post(HS_EV_RX_GAP, HS_PEND_RX_GAP);
     }
 }
 
-/* RX DMA transfer complete (last node) or error.  TODO (R5): rename to
- * tiku_stm32n6_gpdma_ch1_isr.  On completion: RTOIE = 0 and DMAR = 0 before
- * posting, so a receiver timeout cannot follow a complete tensor. */
-void hs_dma_rx_isr(void) {
-    /* TODO: DTEF/ULEF/USEF -> hs_isr_fault(HS_FAULT_DMA_RX);
-     *       TCF -> hs_isr_post(HS_EV_TENSOR_DONE, HS_PEND_TENSOR_DONE) */
+/* RX DMA transfer complete (end of the last list node) or error.  On
+ * completion RTO and DMAR go off before the event is posted, so a receiver
+ * timeout cannot follow a complete tensor. */
+void tiku_stm32n6_gpdma_ch1_isr(void) {
+    const uint32_t sr = TIKU_REG32(STM32N6_GPDMA_SR(HS_CH_RX));
+
+    TIKU_REG32(STM32N6_GPDMA_FCR(HS_CH_RX)) = STM32N6_GPDMA_FCR_ALL;
+    if (sr & HS_DMA_ERRORS) {
+        TIKU_REG32(STM32N6_GPDMA_CR(HS_CH_RX)) = 0UL;
+        TIKU_REG32(STM32N6_USART_CR3(HS_UART)) &= ~STM32N6_USART_CR3_DMAR;
+        hs_rx_phase = 0U;
+        hs_isr_fault(HS_FAULT_DMA_RX);
+    } else if (sr & STM32N6_GPDMA_SR_TCF) {
+        TIKU_REG32(STM32N6_GPDMA_CR(HS_CH_RX)) = 0UL;
+        TIKU_REG32(STM32N6_USART_CR3(HS_UART)) &= ~STM32N6_USART_CR3_DMAR;
+        TIKU_REG32(STM32N6_USART_CR1(HS_UART)) &= ~STM32N6_USART_CR1_RTOIE;
+        TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = STM32N6_USART_ICR_RTOCF;
+        hs_rx_phase = 2U;
+        hs_isr_post(HS_EV_TENSOR_DONE, HS_PEND_TENSOR_DONE);
+    }
 }
 
 /* CRC DMA transfer complete (end of the last list node) or error. */
