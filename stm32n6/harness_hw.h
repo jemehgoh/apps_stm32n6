@@ -59,6 +59,33 @@
 #define HS_IRQ_PRIO             0U
 
 /*---------------------------------------------------------------------------*/
+/* Fault injection (debug build, -DHS_FAULT_INJECT=1)                        */
+/*---------------------------------------------------------------------------*/
+
+/* IMAGE_HDR.reserved selects one injected fault for that image; a normal
+ * image sends 0.  The hardware layer applies kinds 1 to 4 once, to the next
+ * transfer of the channel concerned.  The errors are real DMA user-setting
+ * and link errors, so the whole path is exercised: channel flags, ISR, event,
+ * handler.  Production builds ignore the field. */
+#ifndef HS_FAULT_INJECT
+#define HS_FAULT_INJECT         0
+#endif
+#if HS_FAULT_INJECT
+enum {
+    HS_INJ_NONE     = 0,
+    HS_INJ_RX_USEF  = 1,    /* RX channel: misaligned destination */
+    HS_INJ_RX_LINK  = 2,    /* RX channel: list node fetched from a bad page */
+    HS_INJ_CRC_USEF = 3,    /* CRC channel: misaligned source */
+    HS_INJ_TX_USEF  = 4,    /* TX channel: misaligned source (the READY) */
+    HS_INJ_NPU_WDT  = 5     /* NPU watchdog far shorter than an inference */
+};
+/* CONFIG.flags bit: after the ACK, stall 50 ms with interrupts masked, so
+ * bytes sent meanwhile overrun the receiver FIFO (ORE). */
+#define HS_INJ_CFG_STALL        0x8000U
+extern volatile uint8_t hs_hw_inject;
+#endif
+
+/*---------------------------------------------------------------------------*/
 /* Called from the ISRs; defined in stm32n6570_dk_harness.c                  */
 /*---------------------------------------------------------------------------*/
 
@@ -95,6 +122,7 @@ void hs_hw_rx_ring_stop(void);
 int hs_hw_rx_getc(uint8_t *b);
 void hs_hw_rx_flush(void);
 uint32_t hs_hw_rx_drops(void);
+uint32_t hs_hw_rto_count(void);         /* receiver timeouts seen by the ISR */
 
 /* RX DMA of the tensor: arm, bytes still to come, abort; receiver off. */
 int hs_hw_rx_tensor_arm(void *dst, uint32_t len);

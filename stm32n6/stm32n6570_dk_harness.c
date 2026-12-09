@@ -52,12 +52,16 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <interfaces/led/tiku_led.h>
 #include <interfaces/npu/tiku_npu.h>
 #include <kernel/timers/tiku_cycles.h>
 #include <kernel/timers/tiku_prof.h>
 
 #include <arch/stm32n6/tiku_cache_arch.h>
+#include <arch/stm32n6/tiku_cpu_common.h>
 #include <arch/stm32n6/tiku_cpu_freq_boot_arch.h>
+#include <arch/stm32n6/tiku_fault_arch.h>
+#include <arch/stm32n6/tiku_mem_arch.h>
 #include <arch/stm32n6/tiku_npu_arch.h>
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
 
@@ -94,6 +98,19 @@ _Static_assert(HS_MAX_DET >= 1 && HS_MAX_DET + 1 <= EDGE_PP_MAX_OUT,
 #endif
 #ifndef HS_HAVE_DISC
 #define HS_HAVE_DISC            0
+#endif
+
+/* Show the previous fault on the DK's LEDs for a few seconds after boot
+ * (hs_boot_diag).  Only on a boot that follows a fault or a watchdog reset. */
+#ifndef HS_FAULT_LED
+#define HS_FAULT_LED            1
+#endif
+
+/* Debug builds: -DHS_DEBUG_STATS=1 adds a counters LOG after every HELLO
+ * reply; -DHS_FAULT_INJECT=1 (harness_hw.h) lets IMAGE_HDR.reserved inject
+ * one fault.  Production builds have neither. */
+#ifndef HS_DEBUG_STATS
+#define HS_DEBUG_STATS          0
 #endif
 
 /* Debug build (-DHS_CRC_SELFTEST=1): after the boot HELLO, run the tensor CRC
@@ -151,6 +168,7 @@ static struct {
     hello_t   hello;            /* built at boot, sent as is */
     uint8_t   model_ok;         /* model input matches the protocol */
     uint8_t   dma_ok;           /* pool, lists and CRC channel are ready */
+    uint8_t   inject;           /* HS_INJ_* of the image in progress */
     uint32_t  dma_fault;        /* HS_FAULT_POOL_* when they are not */
     uint8_t   npu_dead;         /* NPU watchdog fired: refuse images */
 
@@ -250,6 +268,7 @@ static void hs_prof_snapshot(timing_t *out) {
 /* Post an event, or record it for hs_on_rx_data to replay. */
 void hs_isr_post(tiku_event_t ev, uint32_t pend_bit) {
     if (!tiku_process_post(&harness_process, ev, NULL)) {
+        ++hs.post_fails;
         hs_irq_pending |= pend_bit;
         tiku_process_poll(&harness_process);
     }
@@ -259,6 +278,7 @@ void hs_isr_fault(uint32_t code) {
     hs_fault_code = code;
     if (!tiku_process_post(&harness_process, HS_EV_FAULT,
                            (tiku_event_data_t)(uintptr_t)code)) {
+        ++hs.post_fails;
         hs_irq_pending |= HS_PEND_FAULT;        /* replayed with hs_fault_code */
         tiku_process_poll(&harness_process);
     }
@@ -347,6 +367,14 @@ static void hs_send_ack(uint16_t seq, uint8_t acked_type) {
 }
 
 /* LOG: never in RUN, so logging never falls inside a timed region. */
+/* One LOG waiting for a free TX slot. */
+static struct {
+    uint8_t  used;
+    uint8_t  level;
+    uint16_t len;
+    char     text[MAX_LOG_TEXT];
+} hs_log_stash;
+
 static void hs_log(uint8_t level, const char *text) {
     struct {
         log_hdr_t h;
@@ -360,11 +388,83 @@ static void hs_log(uint8_t level, const char *text) {
     if (n > MAX_LOG_TEXT) {
         n = MAX_LOG_TEXT;
     }
+    if (hs.tx_busy && hs.pend_len != 0U) {
+        /* Both TX slots are taken: keep one LOG and send it when a slot
+         * frees (hs_on_tx_done), instead of dropping it. */
+        if (!hs_log_stash.used) {
+            hs_log_stash.used = 1U;
+            hs_log_stash.level = level;
+            hs_log_stash.len = (uint16_t)n;
+            memcpy(hs_log_stash.text, text, n);
+        }
+        return;
+    }
     memset(&m.h, 0, sizeof m.h);
     m.h.level = level;
     memcpy(m.text, text, n);
     hs_send(MSG_LOG, hs.seq, 0U, &m, (uint32_t)(sizeof m.h + n));
 }
+
+/* Send the stashed LOG once the pending slot is free again. */
+static void hs_log_flush_stash(void) {
+    char text[MAX_LOG_TEXT + 1U];
+
+    if (!hs_log_stash.used || (hs.tx_busy && hs.pend_len != 0U)) {
+        return;
+    }
+    memcpy(text, hs_log_stash.text, hs_log_stash.len);
+    text[hs_log_stash.len] = '\0';
+    hs_log_stash.used = 0U;
+    hs_log(hs_log_stash.level, text);
+}
+
+/*---------------------------------------------------------------------------*/
+/* Debug counters (-DHS_DEBUG_STATS=1)                                       */
+/*---------------------------------------------------------------------------*/
+
+/* A fault in IDLE sends no reply, and one in RX_TENSOR is answered while the
+ * host may still be at a wrong baud rate, so the host cannot always see it.
+ * With HS_DEBUG_STATS, every HELLO_REQ is answered by the HELLO and then a LOG
+ * with these counters; there is no SWD read of a running image to fall back
+ * on. */
+#if HS_DEBUG_STATS
+static struct {
+    uint32_t ore, fe, ne, dma_rx, dma_crc, dma_tx, other;
+    uint32_t last_code;
+    uint8_t  last_state;
+} hs_stats;
+
+static void hs_stats_fault(uint32_t code) {
+    switch (code) {
+    case HS_FAULT_USART_ORE: ++hs_stats.ore;     break;
+    case HS_FAULT_USART_FE:  ++hs_stats.fe;      break;
+    case HS_FAULT_USART_NE:  ++hs_stats.ne;      break;
+    case HS_FAULT_DMA_RX:    ++hs_stats.dma_rx;  break;
+    case HS_FAULT_DMA_CRC:   ++hs_stats.dma_crc; break;
+    case HS_FAULT_DMA_TX:    ++hs_stats.dma_tx;  break;
+    default:                 ++hs_stats.other;   break;
+    }
+    hs_stats.last_code = code;
+    hs_stats.last_state = hs.state;
+}
+
+static void hs_stats_send(void) {
+    char msg[MAX_LOG_TEXT];
+
+    (void)snprintf(msg, sizeof msg,
+        "stats: ore %lu fe %lu ne %lu dma_rx %lu dma_crc %lu dma_tx %lu "
+        "other %lu last 0x%lx state %u ring_drops %lu tx_drops %lu "
+        "post_fails %lu rto %lu",
+        (unsigned long)hs_stats.ore, (unsigned long)hs_stats.fe,
+        (unsigned long)hs_stats.ne, (unsigned long)hs_stats.dma_rx,
+        (unsigned long)hs_stats.dma_crc, (unsigned long)hs_stats.dma_tx,
+        (unsigned long)hs_stats.other, (unsigned long)hs_stats.last_code,
+        (unsigned)hs_stats.last_state, (unsigned long)hs_hw_rx_drops(),
+        (unsigned long)hs.tx_drops, (unsigned long)hs.post_fails,
+        (unsigned long)hs_hw_rto_count());
+    hs_log(1U, msg);
+}
+#endif /* HS_DEBUG_STATS */
 
 /*---------------------------------------------------------------------------*/
 /* State changes                                                             */
@@ -390,6 +490,11 @@ static void hs_start_tensor_rx(uint16_t seq) {
 
     hs_hw_rx_ring_stop();
     hs_hw_rx_flush();
+#if HS_FAULT_INJECT
+    if (hs.inject == HS_INJ_RX_USEF || hs.inject == HS_INJ_RX_LINK) {
+        hs_hw_inject = hs.inject;
+    }
+#endif
     if (hs_hw_rx_tensor_arm(hs_in_buf, hs.img.tensor_len) != 0) {
         hs_send_error(seq, ERR_INTERNAL, HS_FAULT_DMA_RX);
         hs_enter_idle();
@@ -398,6 +503,11 @@ static void hs_start_tensor_rx(uint16_t seq) {
     hs.state = ST_RX_TENSOR;
     r.image_id = hs.img.image_id;
     r.tensor_len = hs.img.tensor_len;
+#if HS_FAULT_INJECT
+    if (hs.inject == HS_INJ_TX_USEF) {
+        hs_hw_inject = HS_INJ_TX_USEF;
+    }
+#endif
     hs_send(MSG_READY, seq, 0U, &r, sizeof r);
 }
 
@@ -424,6 +534,15 @@ static void hs_handle_config(uint16_t seq) {
     hs.cfg = c;
     hs_hw_uart_set_rto(c.rx_timeout_ms);
     hs_send_ack(seq, MSG_CONFIG);
+#if HS_FAULT_INJECT
+    if (c.flags & HS_INJ_CFG_STALL) {
+        /* The ACK is on its way by DMA; hold the CPU off long enough for the
+         * host's next bytes to overrun the receiver FIFO. */
+        tiku_atomic_enter();
+        tiku_cpu_stm32n6_delay_ms(50U);
+        tiku_atomic_exit();
+    }
+#endif
 }
 
 static void hs_handle_image_hdr(uint16_t seq) {
@@ -451,6 +570,10 @@ static void hs_handle_image_hdr(uint16_t seq) {
     }
     hs.img = ih;
     hs.seq = seq;
+#if HS_FAULT_INJECT
+    hs_hw_inject = HS_INJ_NONE;
+    hs.inject = (uint8_t)ih.reserved;
+#endif
     hs_start_tensor_rx(seq);
 }
 
@@ -512,6 +635,9 @@ static void hs_dispatch_request(void) {
     switch (h->type) {
     case MSG_HELLO_REQ:
         hs_send(MSG_HELLO, h->seq, 0U, &hs.hello, sizeof(hs.hello));
+#if HS_DEBUG_STATS
+        hs_stats_send();
+#endif
         break;
     case MSG_CONFIG:
         hs_handle_config(h->seq);
@@ -756,6 +882,145 @@ static void hs_hello_init(void) {
 
 /* TIKU_EVENT_INIT: bring up the UART, profiling and the model; send the boot
  * HELLO. */
+/*---------------------------------------------------------------------------*/
+/* Boot diagnostics: why the board last reset                                */
+/*---------------------------------------------------------------------------*/
+
+/* A reset is invisible once the image is gone, and the kernel's fault dump goes
+ * out the console alias of USART1, which the harness makes secure: it never
+ * reaches the host.  So every boot reports what the kernel knows: the reset
+ * cause (tiku_common_reset_reason, which also clears the hardware flags), the
+ * state of the durable-region restore, and the fault record the handler saved
+ * to the NOR mirror before it reset the part.  The record stays in the mirror
+ * until the durable region is next flushed, so a record can be older than the
+ * last reset: read it together with the cause.
+ *
+ * The same facts drive the LEDs for a few seconds, for a board with no host
+ * attached (HS_FAULT_LED=0 turns that off):
+ *   LD1  blinks the fault kind (1 hard, 2 memmanage, 3 bus, 4 usage,
+ *        5 secure); solid when a watchdog reset left no fault record
+ *   LD2  on: the fault was taken inside an exception handler
+ *   LD3  on: the reset was the watchdog
+ * It runs only if a fault record exists and the reset was a software reset
+ * (the fault handler's) or the watchdog, or if the watchdog reset the part
+ * with no record, which is what an interrupt that never returns looks like. */
+
+#define HS_RR_NONE      0x0000U     /* tiku_cpu_stm32n6_reset_reason values */
+#define HS_RR_BOR       0x0002U
+#define HS_RR_PIN       0x0004U
+#define HS_RR_SW        0x0006U     /* SYSRESETREQ, CPU lockup, bad low power */
+#define HS_RR_WDT       0x0016U
+
+static const char *hs_reset_name(uint16_t rr) {
+    switch (rr) {
+    case HS_RR_NONE: return "power-on";
+    case HS_RR_BOR:  return "brownout";
+    case HS_RR_PIN:  return "nrst-pin";
+    case HS_RR_SW:   return "software/lockup";
+    case HS_RR_WDT:  return "watchdog";
+    default:         return "unknown";
+    }
+}
+
+#if HS_FAULT_LED
+#define HS_LED_STEP_TICKS   (TIKU_CLOCK_SECOND / 5U)    /* 200 ms */
+#define HS_LED_GAP_STEPS    8U
+#ifndef HS_LED_CYCLES
+#define HS_LED_CYCLES       6U
+#endif
+
+static struct tiku_timer hs_led_timer;
+static struct {
+    uint8_t blinks;     /* LD1 blinks per cycle; unused with solid */
+    uint8_t solid;      /* LD1 on throughout */
+    uint8_t ld2;
+    uint8_t ld3;
+    uint8_t step;
+    uint8_t cycle;
+} hs_led;
+
+static void hs_led_all_off(void) {
+    tiku_led_off(0U);
+    tiku_led_off(1U);
+    tiku_led_off(2U);
+}
+
+/* One 200 ms step of the pattern, from TIKU_EVENT_TIMER. */
+static void hs_led_step(void) {
+    const unsigned len = hs_led.solid ? 10U : 2U * hs_led.blinks + HS_LED_GAP_STEPS;
+    const int on1 = hs_led.solid ||
+                    (hs_led.step < 2U * hs_led.blinks && (hs_led.step & 1U) == 0U);
+
+    if (hs_led.cycle >= HS_LED_CYCLES) {
+        hs_led_all_off();
+        return;
+    }
+    if (on1) { tiku_led_on(0U); } else { tiku_led_off(0U); }
+    if (hs_led.ld2) { tiku_led_on(1U); }
+    if (hs_led.ld3) { tiku_led_on(2U); }
+    if (++hs_led.step >= len) {
+        hs_led.step = 0U;
+        ++hs_led.cycle;
+    }
+    tiku_timer_set_event(&hs_led_timer, HS_LED_STEP_TICKS);
+}
+
+static void hs_led_start(uint8_t blinks, uint8_t solid, uint8_t ld2, uint8_t ld3) {
+    tiku_led_init_all();
+    hs_led_all_off();
+    hs_led.blinks = blinks;
+    hs_led.solid = solid;
+    hs_led.ld2 = ld2;
+    hs_led.ld3 = ld3;
+    hs_led.step = 0U;
+    hs_led.cycle = 0U;
+    hs_led_step();
+}
+#endif /* HS_FAULT_LED */
+
+static void hs_boot_diag(void) {
+    const tiku_stm32n6_fault_record_t *f = tiku_stm32n6_fault_last();
+    const uint16_t rr = tiku_common_reset_reason();
+    const int have = (f->magic == TIKU_STM32N6_FAULT_MAGIC);
+    const int restore = tiku_mem_arch_nvm_restore_status();
+    /* A fault ends in a software reset (or the watchdog); any other cause means
+     * the record is older than this reset. */
+    const int fresh = have && (rr == HS_RR_SW || rr == HS_RR_WDT);
+    char msg[MAX_LOG_TEXT];
+
+    if (have) {
+        (void)snprintf(msg, sizeof msg,
+            "boot: reset %s (0x%04x), nvm restore %d; %s fault record #%lu %s "
+            "cfsr %08lx hfsr %08lx addr %08lx pc %08lx lr %08lx psr %08lx",
+            hs_reset_name(rr), (unsigned)rr, restore,
+            fresh ? "last" : "OLDER",
+            (unsigned long)f->count, tiku_stm32n6_fault_kind_name(f->kind),
+            (unsigned long)f->cfsr, (unsigned long)f->hfsr,
+            (unsigned long)f->addr, (unsigned long)f->pc,
+            (unsigned long)f->lr, (unsigned long)f->psr);
+    } else {
+        (void)snprintf(msg, sizeof msg,
+            "boot: reset %s (0x%04x), nvm restore %d; no fault record",
+            hs_reset_name(rr), (unsigned)rr, restore);
+    }
+    hs_log(fresh ? 2U : 1U, msg);
+
+#if HS_FAULT_LED
+#if defined(HS_FAULT_LED_TEST) && HS_FAULT_LED_TEST
+    /* Pattern test: pretend a bus fault inside an exception handler. */
+    (void)fresh;
+    hs_led_start((uint8_t)HS_FAULT_LED_TEST, 0U, 1U, 0U);
+#else
+    if (fresh) {
+        hs_led_start((uint8_t)(f->kind + 1U), 0U,
+                     (uint8_t)((f->psr & 0x1FFUL) != 0UL), rr == HS_RR_WDT);
+    } else if (!have && rr == HS_RR_WDT) {
+        hs_led_start(0U, 1U, 0U, 1U);
+    }
+#endif
+#endif
+}
+
 #if HS_CRC_SELFTEST
 static void hs_st_start(void);
 #endif
@@ -797,6 +1062,7 @@ static void hs_on_init(void) {
     hs_enter_idle();
     hs_send(MSG_HELLO, SEQ_UNSOLICITED, HDR_FLAG_BOOT,
             &hs.hello, sizeof hs.hello);
+    hs_boot_diag();
     if (!hs.model_ok) {
         hs_log(3U, hs_model_diag);
     } else if (!hs.dma_ok) {
@@ -882,6 +1148,11 @@ static void hs_on_tensor_done(void) {
         return;             /* stale: the transfer was aborted */
     }
     hs_hw_rx_disable();
+#if HS_FAULT_INJECT
+    if (hs.inject == HS_INJ_CRC_USEF) {
+        hs_hw_inject = HS_INJ_CRC_USEF;
+    }
+#endif
     if (hs_hw_crc_dma_start(hs_in_buf, hs.img.tensor_len) != 0) {
         hs_send_error(hs.seq, ERR_INTERNAL, HS_FAULT_CRC_START);
         hs_enter_idle();
@@ -1069,7 +1340,19 @@ static void hs_on_crc_done(void) {
         hs_enter_idle();
         return;
     }
-    tiku_timer_set_event(&hs_npu_timer, HS_NPU_TIMEOUT_TICKS);
+    {
+        tiku_clock_time_t wd = HS_NPU_TIMEOUT_TICKS;
+
+#if HS_FAULT_INJECT
+        if (hs.inject == HS_INJ_NPU_WDT) {
+            wd = TIKU_CLOCK_SECOND / 50U;       /* about 20 ms; a run takes 59 */
+            if (wd == 0U) {
+                wd = 1U;
+            }
+        }
+#endif
+        tiku_timer_set_event(&hs_npu_timer, wd);
+    }
 }
 
 /* TIKU_EVENT_NPU_DONE: decode, NMS, features, discriminator; send RESULT. */
@@ -1144,22 +1427,31 @@ static void hs_on_tx_done(void) {
         hs.pend_len = 0U;
         hs_tx_kick(len);
     }
+    hs_log_flush_stash();
 }
 
 /* HS_EV_FAULT: USART line errors or a DMA transfer error. */
 static void hs_on_fault(uint32_t code) {
+#if HS_DEBUG_STATS
+    hs_stats_fault(code);
+#endif
 #if HS_CRC_SELFTEST
     if (hs_st.active && code == HS_FAULT_DMA_CRC) {
         hs_st_fail("DMA error", 0U);
         return;
     }
 #endif
+    if (code == HS_FAULT_DMA_TX) {
+        /* The packet never left.  Free the TX slot and send what waits for
+         * it; reception is unaffected, so the state stays as it is.  (Doing
+         * this inside RX_TENSOR's abort path left tx_busy set for good, and
+         * the ERROR queued behind it never went out.) */
+        ++hs.tx_drops;
+        hs_on_tx_done();
+        return;
+    }
     switch (hs.state) {
     case ST_IDLE:
-        if (code == HS_FAULT_DMA_TX) {
-            hs.tx_busy = 0U;
-            ++hs.tx_drops;
-        }
         hs_parser_reset();      /* the magic-number search recovers */
         break;
     case ST_RX_TENSOR:
@@ -1168,18 +1460,19 @@ static void hs_on_fault(uint32_t code) {
         hs_enter_idle();
         break;
     default:
-        /* RUN: only a TX error can happen (receiver off, CRC DMA done). */
-        if (code == HS_FAULT_DMA_TX) {
-            hs.tx_busy = 0U;
-            ++hs.tx_drops;
-        }
-        break;
+        break;                  /* RUN: the receiver is off */
     }
 }
 
 /* TIKU_EVENT_TIMER: the NPU did not finish.  It cannot be recovered in place:
  * report, refuse later images, and let the host reset the board (9.4). */
 static void hs_on_timer(tiku_event_data_t data) {
+#if HS_FAULT_LED
+    if (data == (tiku_event_data_t)&hs_led_timer) {
+        hs_led_step();
+        return;
+    }
+#endif
     if (data != (tiku_event_data_t)&hs_npu_timer || hs.state != ST_RUN) {
         return;
     }
@@ -1192,6 +1485,10 @@ static void hs_on_timer(tiku_event_data_t data) {
 /* TIKU_EVENT_EXIT */
 static void hs_on_exit(void) {
     tiku_timer_stop(&hs_npu_timer);
+#if HS_FAULT_LED
+    tiku_timer_stop(&hs_led_timer);
+    hs_led_all_off();
+#endif
     hs_hw_rx_tensor_abort();
     hs_hw_rx_disable();
     hs_hw_uart_release();       /* USART1 back to the console */

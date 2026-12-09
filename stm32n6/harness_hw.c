@@ -120,6 +120,10 @@ static volatile uint16_t hs_ring_head;
 static volatile uint16_t hs_ring_tail;
 static volatile uint32_t hs_ring_drops;     /* bytes lost to a full ring */
 
+#if HS_FAULT_INJECT
+volatile uint8_t hs_hw_inject;
+#endif
+
 /* Tensor RX state.  Phase: 0 idle or aborted, 1 DMA armed, 2 complete.  The ISR
  * counts every receiver timeout; arm notes the count, so a gap is "fresh" only
  * if one fired after the transfer was armed. */
@@ -513,6 +517,10 @@ uint32_t hs_hw_rx_drops(void) {
     return hs_ring_drops;
 }
 
+uint32_t hs_hw_rto_count(void) {
+    return hs_rto_count;
+}
+
 /* Arm the RX DMA: USART1 RDR -> dst over the receive list, then CR3.DMAR = 1.
  * RTO stays on as the gap-between-bytes timeout.  Returns 0, or -1 if the DMA
  * setup failed, len is not the tensor length or the channel is busy. */
@@ -550,6 +558,18 @@ int hs_hw_rx_tensor_arm(void *dst, uint32_t len) {
     TIKU_REG32(STM32N6_GPDMA_DAR(ch)) = (uint32_t)(uintptr_t)dst;
     TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = hs_list_rx.head_base;
     TIKU_REG32(STM32N6_GPDMA_LLR(ch)) = hs_list_rx.head_llr;
+#if HS_FAULT_INJECT
+    if (hs_hw_inject == HS_INJ_RX_USEF) {
+        hs_hw_inject = HS_INJ_NONE;
+        /* Word-wide writes to an odd address: a user-setting error. */
+        TIKU_REG32(STM32N6_GPDMA_TR1(ch)) |=
+            STM32N6_GPDMA_DW_WORD << STM32N6_GPDMA_TR1_DDW_POS;
+        TIKU_REG32(STM32N6_GPDMA_DAR(ch)) = (uint32_t)(uintptr_t)dst + 1U;
+    } else if (hs_hw_inject == HS_INJ_RX_LINK) {
+        hs_hw_inject = HS_INJ_NONE;
+        TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = 0UL;   /* nodes read from page 0 */
+    }
+#endif
     hs_rx_gap_mark = hs_rto_count;
     hs_rx_phase = 1U;
     TIKU_REG32(STM32N6_GPDMA_CR(ch)) = (3UL << STM32N6_GPDMA_CR_PRIO_POS) |
@@ -658,6 +678,17 @@ int hs_hw_tx_start(const void *buf, uint32_t len) {
     TIKU_REG32(STM32N6_GPDMA_SAR(ch)) = (uint32_t)(uintptr_t)buf;
     TIKU_REG32(STM32N6_GPDMA_DAR(ch)) = (uint32_t)STM32N6_USART_TDR(HS_UART);
     TIKU_REG32(STM32N6_GPDMA_LLR(ch)) = 0UL;
+#if HS_FAULT_INJECT
+    if (hs_hw_inject == HS_INJ_TX_USEF) {
+        hs_hw_inject = HS_INJ_NONE;
+        /* Half-word reads from an odd address: a user-setting error. */
+        TIKU_REG32(STM32N6_GPDMA_TR1(ch)) =
+            (TIKU_REG32(STM32N6_GPDMA_TR1(ch)) &
+             ~(3UL << STM32N6_GPDMA_TR1_SDW_POS)) |
+            (STM32N6_GPDMA_DW_HALF << STM32N6_GPDMA_TR1_SDW_POS);
+        TIKU_REG32(STM32N6_GPDMA_SAR(ch)) = (uint32_t)(uintptr_t)buf + 1U;
+    }
+#endif
     TIKU_REG32(STM32N6_GPDMA_CR(ch))  = HS_DMA_IRQS | STM32N6_GPDMA_CR_EN;
     return 0;
 }
@@ -701,6 +732,12 @@ static int hs_crc_start(const void *src, const hs_dma_list_t *l) {
     TIKU_REG32(STM32N6_GPDMA_DAR(ch)) = (uint32_t)STM32N6_CRC_DR;
     TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = l->head_base;
     TIKU_REG32(STM32N6_GPDMA_LLR(ch)) = l->head_llr;
+#if HS_FAULT_INJECT
+    if (hs_hw_inject == HS_INJ_CRC_USEF) {
+        hs_hw_inject = HS_INJ_NONE;
+        TIKU_REG32(STM32N6_GPDMA_SAR(ch)) = (uint32_t)(uintptr_t)src + 1U;
+    }
+#endif
     TIKU_REG32(STM32N6_GPDMA_CR(ch))  = HS_DMA_IRQS | STM32N6_GPDMA_CR_EN;
     return 0;
 }
