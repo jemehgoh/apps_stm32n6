@@ -29,6 +29,11 @@
 #define HS_FAULT_TX_BUSY        0x0021UL
 #define HS_FAULT_NPU_TIMEOUT    0x0030UL
 #define HS_FAULT_NPU_DEAD       0x0031UL
+#define HS_FAULT_POOL_CREATE    0x0040UL    /* tiku_mem_pool_create failed */
+#define HS_FAULT_POOL_PLACE     0x0041UL    /* pool not in AXISRAM / unaligned */
+#define HS_FAULT_POOL_PAGE      0x0042UL    /* pool straddles a 64 KB page */
+#define HS_FAULT_POOL_SIZE      0x0043UL    /* tensor needs too many blocks */
+#define HS_FAULT_CRC_SECURE     0x0044UL    /* RIFSC refused the CRC setup */
 
 /*---------------------------------------------------------------------------*/
 /* Events                                                                    */
@@ -97,13 +102,28 @@ uint32_t hs_hw_rx_tensor_remaining(void);
 void hs_hw_rx_tensor_abort(void);
 void hs_hw_rx_disable(void);
 
+/* HPDMA1 linked lists and the CRC unit (R4).  Creates the node pool on
+ * tiku_mem_pool_create, builds the receive and CRC lists for tensor_len bytes,
+ * makes the CRC unit secure (undone by hs_hw_uart_release) and sets up
+ * channel 3.  Returns 0, or an HS_FAULT_POOL_* / HS_FAULT_CRC_SECURE code with
+ * everything undone.  Call after hs_hw_uart_init. */
+uint32_t hs_hw_dma_init(uint32_t tensor_len);
+
 /* TX DMA of one packet.  Returns 0, or -1 if len is out of range or a
  * transfer is still running. */
 int hs_hw_tx_start(const void *buf, uint32_t len);
 
-/* CRC of the tensor by DMA: start, then read CRC_DR once HS_EV_CRC_DONE
- * arrives. */
+/* CRC of the tensor by DMA over the prebuilt list: start (len must be the
+ * tensor_len given to hs_hw_dma_init), then read CRC_DR once HS_EV_CRC_DONE
+ * arrives.  Returns 0, or -1 if the channel is busy, the length is wrong or
+ * hs_hw_dma_init failed. */
 int hs_hw_crc_dma_start(const void *src, uint32_t len);
 uint32_t hs_hw_crc_read(void);
+
+/* Self-test support: the same transfer over any length that is a multiple of
+ * 4, with a temporary list from the pool.  hs_hw_crc_test_end() frees it; call
+ * it before the next start and when done. */
+int hs_hw_crc_test_start(const void *src, uint32_t len);
+void hs_hw_crc_test_end(void);
 
 #endif /* HARNESS_HW_H_ */

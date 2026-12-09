@@ -10,18 +10,27 @@
  * HPDMA1 channels: 1 receives the tensor, 2 sends replies, 3 feeds the CRC
  * unit.  Channel 0 belongs to tiku_dma_arch.c.
  *
- * STATUS: R3.  UART set-up, the TX channel and IDLE reception (RX ring, receiver
- * timeout, USART1 ISR) work; the CRC DMA (R4) and the tensor RX DMA (R5) are
- * still stubs marked TODO. */
+ * Linked lists: a transfer moves at most 65532 bytes per block (BR1.BNDT is 16
+ * bits, kept a multiple of 4 for the CRC's word writes), so the tensor RX and
+ * CRC transfers are lists of ceil(len / 65532) blocks.  The first block is in
+ * the channel registers, the others in 8-byte nodes {BR1, LLR} from a
+ * tiku_pool_t; the addresses carry on from block to block.  The lists are
+ * built once, at init: nothing is allocated per image or in an ISR.
+ *
+ * STATUS: R4.  UART set-up, the TX channel, IDLE reception and the CRC DMA
+ * work; the tensor RX DMA (R5) is still a stub marked TODO. */
 #include "tiku.h"
 
 #if defined(TIKU_APP_STM32N6570_DK_HARNESS)
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
+#include <arch/stm32n6/tiku_cache_arch.h>
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
 #include <arch/stm32n6/tiku_uart_arch.h>
+#include <kernel/memory/tiku_mem.h>
 
 #include "harness_hw.h"
 
@@ -41,6 +50,23 @@
 #define HS_TX_PORTS     STM32N6_GPDMA_TR1_DAP
 #endif
 
+/* CRC channel bus ports: the tensor on port 0, CRC_DR on port 1.  Override
+ * with -DHS_CRC_PORTS=... if the transfer ends in a data transfer error. */
+#ifndef HS_CRC_PORTS
+#define HS_CRC_PORTS    STM32N6_GPDMA_TR1_DAP
+#endif
+
+/* Linked lists.  A block is at most 65532 bytes; a list has at most
+ * HS_LLI_PER_LIST nodes after its first block, so a tensor of up to five
+ * blocks (327,660 bytes: a 320x320x3 model needs 307,200) fits.  Two lists
+ * (receive, CRC) of that size need HS_LLI_MAX nodes. */
+#define HS_DMA_BLOCK_MAX    65532UL
+#define HS_LLI_PER_LIST     4U
+#define HS_LLI_MAX          (2U * HS_LLI_PER_LIST)
+
+#define HS_SRAM_BASE        0x34000000UL        /* AXISRAM, secure alias */
+#define HS_SRAM_END         0x34400000UL
+
 #define HS_DMA_ERRORS   (STM32N6_GPDMA_SR_DTEF | STM32N6_GPDMA_SR_ULEF | \
                          STM32N6_GPDMA_SR_USEF)
 #define HS_DMA_IRQS     (STM32N6_GPDMA_CR_TCIE | STM32N6_GPDMA_CR_DTEIE | \
@@ -55,6 +81,29 @@
 
 static uint32_t hs_baud;
 static uint8_t  hs_uart_secure;
+
+/* A linked-list node: the registers the previous block's LLR said to update,
+ * in register order (BR1, then LLR). */
+typedef struct {
+    uint32_t br1;
+    uint32_t llr;       /* 0 ends the list */
+} hs_lli_t;
+
+typedef struct {
+    uint32_t  len;                      /* bytes in the whole transfer */
+    uint32_t  first;                    /* bytes of the first block (BR1) */
+    uint32_t  head_llr;                 /* channel LLR: first node, or 0 */
+    uint32_t  head_base;                /* channel LBAR: its 64 KB page */
+    uint8_t   n;                        /* nodes in use */
+    hs_lli_t *node[HS_LLI_PER_LIST];
+} hs_dma_list_t;
+
+static tiku_pool_t   hs_lli_pool;
+static hs_dma_list_t hs_list_rx;        /* tensor RX (R5) */
+static hs_dma_list_t hs_list_crc;       /* tensor CRC */
+static hs_dma_list_t hs_list_tmp;       /* self-test lists */
+static uint8_t       hs_dma_ready;
+static uint8_t       hs_crc_chan_up;    /* channel 3 set up and IRQ on */
 
 /* IDLE receive ring: the USART ISR writes head, the process writes tail. */
 static volatile uint8_t  hs_ring[HS_RING_SIZE];
@@ -130,6 +179,177 @@ static int hs_uart_make_secure(void) {
 }
 
 /*---------------------------------------------------------------------------*/
+/* Linked lists and the CRC unit                                             */
+/*---------------------------------------------------------------------------*/
+
+static uint8_t hs_crc_rif_was;          /* RIFSC bits before: 1 sec, 2 priv */
+static uint8_t hs_crc_rif_set;
+
+/* The CRC unit secure and privileged in RIFSC, as the channel's secure
+ * transactions need, or both bits back as they were.  Only the harness does
+ * this; hs_crc_rif_restore() undoes it. */
+static int hs_crc_make_secure(void) {
+    const uint32_t bit = STM32N6_RIFSC_CRC_BIT;
+
+    hs_crc_rif_was =
+        (uint8_t)(((TIKU_REG32(STM32N6_RIFSC_RISC_SECCFGR2) & bit) ? 1U : 0U) |
+                  ((TIKU_REG32(STM32N6_RIFSC_RISC_PRIVCFGR2) & bit) ? 2U : 0U));
+    hs_crc_rif_set = 1U;
+    TIKU_REG32(STM32N6_RIFSC_RISC_SECCFGR2)  |= bit;
+    TIKU_REG32(STM32N6_RIFSC_RISC_PRIVCFGR2) |= bit;
+    if ((TIKU_REG32(STM32N6_RIFSC_RISC_SECCFGR2) & bit) == 0UL ||
+        (TIKU_REG32(STM32N6_RIFSC_RISC_PRIVCFGR2) & bit) == 0UL) {
+        return -1;
+    }
+    return 0;
+}
+
+static void hs_crc_rif_restore(void) {
+    const uint32_t bit = STM32N6_RIFSC_CRC_BIT;
+
+    if (!hs_crc_rif_set) {
+        return;
+    }
+    if (!(hs_crc_rif_was & 1U)) {
+        TIKU_REG32(STM32N6_RIFSC_RISC_SECCFGR2) &= ~bit;
+    }
+    if (!(hs_crc_rif_was & 2U)) {
+        TIKU_REG32(STM32N6_RIFSC_RISC_PRIVCFGR2) &= ~bit;
+    }
+    hs_crc_rif_set = 0U;
+}
+
+static void hs_list_free(hs_dma_list_t *l) {
+    for (unsigned i = 0U; i < HS_LLI_PER_LIST; ++i) {
+        if (l->node[i] != NULL) {
+            (void)tiku_pool_free(&hs_lli_pool, l->node[i]);
+        }
+    }
+    memset(l, 0, sizeof *l);
+}
+
+/* Push the nodes out to memory: the DMA reads them, not the cache.  The pool
+ * is cache-line aligned with one node per line, so this touches nothing else. */
+static void hs_pool_clean(void) {
+    tiku_stm32n6_dcache_clean(hs_lli_pool.buf,
+        (size_t)hs_lli_pool.block_size * hs_lli_pool.block_count);
+}
+
+/* Split len bytes into blocks: the first for the channel registers, the rest
+ * in nodes that reload only BR1 and LLR (the addresses carry on).  len must
+ * be a multiple of 4.  Returns 0 or HS_FAULT_POOL_SIZE; on failure nothing
+ * stays allocated. */
+static uint32_t hs_list_build(hs_dma_list_t *l, uint32_t len) {
+    uint32_t blocks;
+    uint32_t rest;
+    unsigned i;
+
+    memset(l, 0, sizeof *l);
+    if (len == 0U || (len & 3U) != 0U) {
+        return HS_FAULT_POOL_SIZE;
+    }
+    blocks = (len + HS_DMA_BLOCK_MAX - 1U) / HS_DMA_BLOCK_MAX;
+    if (blocks - 1U > HS_LLI_PER_LIST) {
+        return HS_FAULT_POOL_SIZE;
+    }
+    l->len = len;
+    l->first = (len < HS_DMA_BLOCK_MAX) ? len : HS_DMA_BLOCK_MAX;
+    rest = len - l->first;
+    for (i = 0U; i + 1U < blocks; ++i) {
+        hs_lli_t *nd = (hs_lli_t *)tiku_pool_alloc(&hs_lli_pool);
+        uint32_t link;
+
+        if (nd == NULL) {
+            hs_list_free(l);
+            return HS_FAULT_POOL_SIZE;
+        }
+        l->node[i] = nd;
+        nd->br1 = (rest < HS_DMA_BLOCK_MAX) ? rest : HS_DMA_BLOCK_MAX;
+        nd->llr = 0U;                   /* the last node ends the list */
+        rest -= nd->br1;
+        link = STM32N6_GPDMA_LLR_UB1 | STM32N6_GPDMA_LLR_ULL |
+               ((uint32_t)(uintptr_t)nd & STM32N6_GPDMA_LLR_LA_MSK);
+        if (i == 0U) {
+            l->head_llr = link;
+        } else {
+            l->node[i - 1U]->llr = link;
+        }
+    }
+    l->n = (uint8_t)(blocks - 1U);
+    if (l->n != 0U) {
+        l->head_base = (uint32_t)(uintptr_t)l->node[0] &
+                       STM32N6_GPDMA_LBAR_LBA_MSK;
+    }
+    hs_pool_clean();
+    return 0U;
+}
+
+/* Undo hs_hw_dma_init; safe to repeat. */
+static void hs_dma_teardown(void) {
+    hs_dma_ready = 0U;
+    if (hs_crc_chan_up) {
+        hs_nvic_disable(STM32N6_IRQ_GPDMA1_CH(HS_CH_CRC));
+        hs_dma_channel_stop(HS_CH_CRC);
+        hs_crc_chan_up = 0U;
+    }
+    hs_list_free(&hs_list_tmp);
+    hs_list_free(&hs_list_rx);
+    hs_list_free(&hs_list_crc);
+    if (hs_lli_pool.active) {
+        (void)tiku_pool_destroy(&hs_lli_pool);
+    }
+    hs_crc_rif_restore();
+}
+
+uint32_t hs_hw_dma_init(uint32_t tensor_len) {
+    tiku_mem_request_t req = TIKU_MEM_REQUEST_DEFAULT;
+    uintptr_t base;
+    uintptr_t end;
+    uint32_t fault = 0U;
+
+    hs_dma_teardown();
+    /* The pool rounds its stride up to the alignment: one 8-byte node per
+     * 32-byte cache line. */
+    req.alignment = STM32N6_CACHE_LINE;
+    if (tiku_mem_pool_create(&hs_lli_pool, sizeof(hs_lli_t), HS_LLI_MAX,
+                             &req) != TIKU_MEM_OK) {
+        return HS_FAULT_POOL_CREATE;
+    }
+    base = (uintptr_t)hs_lli_pool.buf;
+    end = base + (size_t)hs_lli_pool.block_size * hs_lli_pool.block_count;
+
+    /* The DMA fetches nodes over the AXI port as secure reads: they must be
+     * in AXISRAM, and an automatic placement promises neither. */
+    if (hs_lli_pool.tier != TIKU_MEM_SRAM || base < HS_SRAM_BASE ||
+        end > HS_SRAM_END || (base & (STM32N6_CACHE_LINE - 1UL)) != 0U ||
+        hs_lli_pool.block_size != STM32N6_CACHE_LINE) {
+        fault = HS_FAULT_POOL_PLACE;
+    } else if ((base & STM32N6_GPDMA_LBAR_LBA_MSK) !=
+               ((end - 1U) & STM32N6_GPDMA_LBAR_LBA_MSK)) {
+        fault = HS_FAULT_POOL_PAGE;     /* LBAR holds one 64 KB page */
+    } else if (hs_crc_make_secure() != 0) {
+        fault = HS_FAULT_CRC_SECURE;
+    }
+    if (fault == 0U) {
+        TIKU_REG32(STM32N6_RCC_AHB4ENR) |= STM32N6_RCC_AHB4ENR_CRC;
+        (void)TIKU_REG32(STM32N6_RCC_AHB4ENR);
+        hs_dma_channel_setup(HS_CH_CRC);
+        hs_nvic_enable(STM32N6_IRQ_GPDMA1_CH(HS_CH_CRC));
+        hs_crc_chan_up = 1U;
+        fault = hs_list_build(&hs_list_rx, tensor_len);
+    }
+    if (fault == 0U) {
+        fault = hs_list_build(&hs_list_crc, tensor_len);
+    }
+    if (fault != 0U) {
+        hs_dma_teardown();
+        return fault;
+    }
+    hs_dma_ready = 1U;
+    return 0U;
+}
+
+/*---------------------------------------------------------------------------*/
 /* UART                                                                      */
 /*---------------------------------------------------------------------------*/
 
@@ -188,6 +408,7 @@ uint32_t hs_hw_uart_init(uint32_t baud) {
 /* Channels and interrupts off, USART1 non-secure again and back in the
  * console's configuration. */
 void hs_hw_uart_release(void) {
+    hs_dma_teardown();
     hs_nvic_disable(STM32N6_IRQ_USART1);
     hs_nvic_disable(STM32N6_IRQ_GPDMA1_CH(HS_CH_TX));
     hs_dma_channel_stop(HS_CH_TX);
@@ -328,20 +549,71 @@ int hs_hw_tx_start(const void *buf, uint32_t len) {
 }
 
 /*---------------------------------------------------------------------------*/
-/* CRC (TODO: R4)                                                            */
+/* CRC                                                                       */
 /*---------------------------------------------------------------------------*/
 
-/* Reset the CRC unit (CRC-32, REV_IN word, REV_OUT, INIT 0xFFFFFFFF) and
- * start the memory -> CRC_DR DMA over len bytes of src. */
+/* Reset the CRC unit (CRC-32 polynomial, INIT 0xFFFFFFFF, REV_IN word,
+ * REV_OUT bit: with 32-bit writes of little-endian data, word reversal makes
+ * the first byte of memory the first byte of the CRC) and start the
+ * memory -> CRC_DR DMA over the list. */
+static int hs_crc_start(const void *src, const hs_dma_list_t *l) {
+    const uint32_t ch = HS_CH_CRC;
+
+    if (!hs_dma_ready) {
+        return -1;
+    }
+    if (TIKU_REG32(STM32N6_GPDMA_CR(ch)) & STM32N6_GPDMA_CR_EN) {
+        return -1;
+    }
+    TIKU_REG32(STM32N6_CRC_INIT) = 0xFFFFFFFFUL;
+    TIKU_REG32(STM32N6_CRC_CR) =
+        STM32N6_CRC_CR_REV_IN_WORD | STM32N6_CRC_CR_REV_OUT_BIT;
+    TIKU_REG32(STM32N6_CRC_CR) =
+        STM32N6_CRC_CR_REV_IN_WORD | STM32N6_CRC_CR_REV_OUT_BIT |
+        STM32N6_CRC_CR_RESET;
+    (void)TIKU_REG32(STM32N6_CRC_CR);       /* the reset lands before the DMA */
+
+    TIKU_REG32(STM32N6_GPDMA_FCR(ch)) = STM32N6_GPDMA_FCR_ALL;
+    TIKU_REG32(STM32N6_GPDMA_TR1(ch)) =
+        (STM32N6_GPDMA_DW_WORD << STM32N6_GPDMA_TR1_SDW_POS) |
+        (STM32N6_GPDMA_DW_WORD << STM32N6_GPDMA_TR1_DDW_POS) |
+        STM32N6_GPDMA_TR1_SINC |
+        STM32N6_GPDMA_TR1_SSEC | STM32N6_GPDMA_TR1_DSEC |
+        HS_CRC_PORTS;
+    TIKU_REG32(STM32N6_GPDMA_TR2(ch)) =
+        STM32N6_GPDMA_TR2_SWREQ | STM32N6_GPDMA_TR2_TCEM_LAST_LLI;
+    TIKU_REG32(STM32N6_GPDMA_BR1(ch)) = l->first;
+    TIKU_REG32(STM32N6_GPDMA_SAR(ch)) = (uint32_t)(uintptr_t)src;
+    TIKU_REG32(STM32N6_GPDMA_DAR(ch)) = (uint32_t)STM32N6_CRC_DR;
+    TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = l->head_base;
+    TIKU_REG32(STM32N6_GPDMA_LLR(ch)) = l->head_llr;
+    TIKU_REG32(STM32N6_GPDMA_CR(ch))  = HS_DMA_IRQS | STM32N6_GPDMA_CR_EN;
+    return 0;
+}
+
+/* The tensor CRC over the list built at init. */
 int hs_hw_crc_dma_start(const void *src, uint32_t len) {
-    (void)src;
-    (void)len;
-    return 0;       /* TODO */
+    if (len != hs_list_crc.len) {
+        return -1;
+    }
+    return hs_crc_start(src, &hs_list_crc);
 }
 
 /* CRC_DR after the CRC DMA, before the final XOR. */
 uint32_t hs_hw_crc_read(void) {
-    return 0U;      /* TODO */
+    return TIKU_REG32(STM32N6_CRC_DR);
+}
+
+int hs_hw_crc_test_start(const void *src, uint32_t len) {
+    hs_hw_crc_test_end();
+    if (!hs_dma_ready || hs_list_build(&hs_list_tmp, len) != 0U) {
+        return -1;
+    }
+    return hs_crc_start(src, &hs_list_tmp);
+}
+
+void hs_hw_crc_test_end(void) {
+    hs_list_free(&hs_list_tmp);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -429,11 +701,17 @@ void hs_dma_rx_isr(void) {
      *       TCF -> hs_isr_post(HS_EV_TENSOR_DONE, HS_PEND_TENSOR_DONE) */
 }
 
-/* CRC DMA transfer complete or error.  TODO (R4): rename to
- * tiku_stm32n6_gpdma_ch3_isr. */
-void hs_dma_crc_isr(void) {
-    /* TODO: DTEF/ULEF/USEF -> hs_isr_fault(HS_FAULT_DMA_CRC);
-     *       TCF -> hs_isr_post(HS_EV_CRC_DONE, HS_PEND_CRC_DONE) */
+/* CRC DMA transfer complete (end of the last list node) or error. */
+void tiku_stm32n6_gpdma_ch3_isr(void) {
+    const uint32_t sr = TIKU_REG32(STM32N6_GPDMA_SR(HS_CH_CRC));
+
+    TIKU_REG32(STM32N6_GPDMA_FCR(HS_CH_CRC)) = STM32N6_GPDMA_FCR_ALL;
+    TIKU_REG32(STM32N6_GPDMA_CR(HS_CH_CRC))  = 0UL;
+    if (sr & HS_DMA_ERRORS) {
+        hs_isr_fault(HS_FAULT_DMA_CRC);
+    } else if (sr & STM32N6_GPDMA_SR_TCF) {
+        hs_isr_post(HS_EV_CRC_DONE, HS_PEND_CRC_DONE);
+    }
 }
 
 #endif /* TIKU_APP_STM32N6570_DK_HARNESS */

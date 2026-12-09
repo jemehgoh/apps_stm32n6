@@ -96,6 +96,12 @@ _Static_assert(HS_MAX_DET >= 1 && HS_MAX_DET + 1 <= EDGE_PP_MAX_OUT,
 #define HS_HAVE_DISC            0
 #endif
 
+/* Debug build (-DHS_CRC_SELFTEST=1): after the boot HELLO, run the tensor CRC
+ * DMA over patterns in the input buffer and send a LOG with the result. */
+#ifndef HS_CRC_SELFTEST
+#define HS_CRC_SELFTEST         0
+#endif
+
 /* Deployed (live) configuration, the CONFIG defaults at boot (section 5.3). */
 #ifndef HS_DEPLOY_SCORE_FLOOR
 #define HS_DEPLOY_SCORE_FLOOR   0.50f
@@ -144,6 +150,8 @@ static struct {
     img_hdr_t img;              /* the tensor being received or run */
     hello_t   hello;            /* built at boot, sent as is */
     uint8_t   model_ok;         /* model input matches the protocol */
+    uint8_t   dma_ok;           /* pool, lists and CRC channel are ready */
+    uint32_t  dma_fault;        /* HS_FAULT_POOL_* when they are not */
     uint8_t   npu_dead;         /* NPU watchdog fired: refuse images */
 
     /* parser */
@@ -435,6 +443,10 @@ static void hs_handle_image_hdr(uint16_t seq) {
     }
     if (hs.npu_dead) {
         hs_send_error(seq, ERR_NPU_FAIL, HS_FAULT_NPU_DEAD);
+        return;
+    }
+    if (!hs.dma_ok) {
+        hs_send_error(seq, ERR_INTERNAL, hs.dma_fault);
         return;
     }
     hs.img = ih;
@@ -744,6 +756,10 @@ static void hs_hello_init(void) {
 
 /* TIKU_EVENT_INIT: bring up the UART, profiling and the model; send the boot
  * HELLO. */
+#if HS_CRC_SELFTEST
+static void hs_st_start(void);
+#endif
+
 static void hs_on_init(void) {
     int rc;
     uint32_t fault;
@@ -772,13 +788,26 @@ static void hs_on_init(void) {
         hs_fault_code = fault;
         return;
     }
+    if (hs.model_ok) {
+        fault = hs_hw_dma_init(hs_in_bytes);
+        hs.dma_fault = fault;
+        hs.dma_ok = (fault == 0U);
+    }
     hs_hw_uart_set_rto(hs.cfg.rx_timeout_ms);
     hs_enter_idle();
     hs_send(MSG_HELLO, SEQ_UNSOLICITED, HDR_FLAG_BOOT,
             &hs.hello, sizeof hs.hello);
     if (!hs.model_ok) {
         hs_log(3U, hs_model_diag);
+    } else if (!hs.dma_ok) {
+        (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                       "dma setup failed: code 0x%04lx",
+                       (unsigned long)hs.dma_fault);
+        hs_log(3U, hs_model_diag);
     }
+#if HS_CRC_SELFTEST
+    hs_st_start();
+#endif
 }
 
 static void hs_on_rx_gap(void);
@@ -856,10 +885,168 @@ static void hs_on_tensor_done(void) {
     }
 }
 
+/*---------------------------------------------------------------------------*/
+/* CRC DMA self-test (-DHS_CRC_SELFTEST=1)                                   */
+/*---------------------------------------------------------------------------*/
+
+#if HS_CRC_SELFTEST
+
+/* Case lengths: the smallest transfer; exactly one block (no node); one block
+ * plus a 4-byte node (the addresses must carry on between blocks); the whole
+ * tensor through the production list; and the whole tensor with its last byte
+ * changed, whose CRC must differ (the engine reads real memory). */
+#define HS_ST_CASES     5U
+#define HS_ST_FLIP_CASE 4U
+
+static struct {
+    uint8_t  active;
+    uint8_t  idx;           /* case in progress */
+    uint8_t  ran;           /* cases completed */
+    uint32_t len;
+    uint32_t expect;        /* CRC-32 of the unmodified pattern */
+    uint8_t  last;          /* the pattern's byte at len - 1 */
+} hs_st;
+
+/* The pattern is the byte stream of an LCG, so the expected CRC can be
+ * regenerated chunk by chunk without the CPU ever reading the buffer. */
+static uint32_t hs_st_next(uint32_t *s) {
+    *s = *s * 1664525UL + 1013904223UL;
+    return *s >> 24;
+}
+
+static void hs_st_fill(void) {
+    volatile uint8_t *p = (volatile uint8_t *)hs_in_buf;
+    uint32_t s = 1U;
+    uint32_t i;
+
+    for (i = 0U; i < hs_in_bytes; ++i) {
+        p[i] = (uint8_t)hs_st_next(&s);
+    }
+    tiku_stm32n6_dcache_clean_invalidate(hs_in_buf, hs_in_bytes);
+}
+
+/* CRC-32 of the first len pattern bytes; *last is the byte at len - 1. */
+static uint32_t hs_st_expect(uint32_t len, uint8_t *last) {
+    uint8_t chunk[64];
+    uint32_t s = 1U;
+    uint32_t crc = 0xFFFFFFFFUL;
+    uint32_t done = 0U;
+
+    while (done < len) {
+        const uint32_t n = (len - done < sizeof chunk) ? len - done
+                                                       : (uint32_t)sizeof chunk;
+        uint32_t i;
+
+        for (i = 0U; i < n; ++i) {
+            chunk[i] = (uint8_t)hs_st_next(&s);
+        }
+        crc = hs_crc32_update(crc, chunk, n);
+        *last = chunk[n - 1U];
+        done += n;
+    }
+    return crc ^ 0xFFFFFFFFUL;
+}
+
+static uint32_t hs_st_case_len(unsigned idx) {
+    static const uint32_t fixed[3] = { 4U, 65532U, 65536U };
+
+    return (idx < 3U) ? fixed[idx] : hs_in_bytes;
+}
+
+static void hs_st_next_case(void);
+
+static void hs_st_fail(const char *why, uint32_t hw) {
+    (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                   "crc selftest: FAIL case %u len %lu hw %08lx sw %08lx (%s)",
+                   (unsigned)hs_st.idx, (unsigned long)hs_st.len,
+                   (unsigned long)hw, (unsigned long)hs_st.expect, why);
+    hs_st.active = 0U;
+    hs_hw_crc_test_end();
+    tiku_stm32n6_dcache_clean_invalidate(hs_in_buf, hs_in_bytes);
+    hs_log(3U, hs_model_diag);
+}
+
+/* HS_EV_CRC_DONE while a case is running. */
+static void hs_st_done(void) {
+    const uint32_t hw = hs_hw_crc_read() ^ 0xFFFFFFFFUL;
+    const int ok = (hs_st.idx == HS_ST_FLIP_CASE) ? (hw != hs_st.expect)
+                                                  : (hw == hs_st.expect);
+
+    if (!ok) {
+        hs_st_fail(hs_st.idx == HS_ST_FLIP_CASE ? "flipped byte not seen"
+                                                : "crc mismatch", hw);
+        return;
+    }
+    hs_hw_crc_test_end();
+    ++hs_st.ran;
+    ++hs_st.idx;
+    hs_st_next_case();
+}
+
+static void hs_st_next_case(void) {
+    uint32_t len = 0U;
+    int rc;
+
+    while (hs_st.idx < HS_ST_CASES) {
+        len = hs_st_case_len(hs_st.idx);
+        if (len <= hs_in_bytes) {
+            break;
+        }
+        ++hs_st.idx;                    /* a model too small for this case */
+    }
+    if (hs_st.idx >= HS_ST_CASES) {
+        hs_st.active = 0U;
+        tiku_stm32n6_dcache_clean_invalidate(hs_in_buf, hs_in_bytes);
+        (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                       "crc selftest: pass (%u cases, %u skipped)",
+                       (unsigned)hs_st.ran,
+                       (unsigned)(HS_ST_CASES - hs_st.ran));
+        hs_log(1U, hs_model_diag);
+        return;
+    }
+    hs_st.len = len;
+    hs_st.expect = hs_st_expect(len, &hs_st.last);
+    if (hs_st.idx == HS_ST_FLIP_CASE) {
+        volatile uint8_t *p = (volatile uint8_t *)hs_in_buf;
+
+        p[len - 1U] = (uint8_t)~hs_st.last;
+        tiku_stm32n6_dcache_clean_invalidate((const void *)&p[len - 1U], 1U);
+    }
+    rc = (len == hs_in_bytes) ? hs_hw_crc_dma_start(hs_in_buf, len)
+                              : hs_hw_crc_test_start(hs_in_buf, len);
+    if (rc != 0) {
+        hs_st_fail("start refused", 0U);
+    }
+}
+
+static void hs_st_start(void) {
+    if (!hs.model_ok || !hs.dma_ok) {
+        (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                       "crc selftest: skipped (model %d dma %d)",
+                       (int)hs.model_ok, (int)hs.dma_ok);
+        hs_log(3U, hs_model_diag);
+        return;
+    }
+    memset(&hs_st, 0, sizeof hs_st);
+    hs_st.active = 1U;
+    hs_st_fill();
+    hs_st_next_case();
+}
+
+#endif /* HS_CRC_SELFTEST */
+
 /* HS_EV_CRC_DONE: compare the CRC; start the NPU on a match. */
 static void hs_on_crc_done(void) {
-    const uint32_t crc = hs_hw_crc_read() ^ 0xFFFFFFFFUL;
+    uint32_t crc;
     int rc;
+
+#if HS_CRC_SELFTEST
+    if (hs_st.active) {
+        hs_st_done();
+        return;
+    }
+#endif
+    crc = hs_hw_crc_read() ^ 0xFFFFFFFFUL;
 
     if (hs.state != ST_RX_TENSOR) {
         return;
@@ -958,6 +1145,12 @@ static void hs_on_tx_done(void) {
 
 /* HS_EV_FAULT: USART line errors or a DMA transfer error. */
 static void hs_on_fault(uint32_t code) {
+#if HS_CRC_SELFTEST
+    if (hs_st.active && code == HS_FAULT_DMA_CRC) {
+        hs_st_fail("DMA error", 0U);
+        return;
+    }
+#endif
     switch (hs.state) {
     case ST_IDLE:
         if (code == HS_FAULT_DMA_TX) {
