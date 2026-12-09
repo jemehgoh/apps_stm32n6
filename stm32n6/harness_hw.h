@@ -47,6 +47,7 @@
 #define HS_PEND_TENSOR_DONE     (1UL << 1)
 #define HS_PEND_CRC_DONE        (1UL << 2)
 #define HS_PEND_TX_DONE         (1UL << 3)
+#define HS_PEND_FAULT           (1UL << 4)   /* code in hs_fault_code */
 
 /* NVIC priority of every harness interrupt.  One level for all of them, the
  * level every kernel IRQ uses too, so no harness ISR preempts another. */
@@ -59,8 +60,12 @@
 /* Post ev to the harness, or record pend_bit for hs_on_rx_data to replay. */
 void hs_isr_post(tiku_event_t ev, uint32_t pend_bit);
 
-/* Record a fault and post HS_EV_FAULT. */
+/* Record a fault and post HS_EV_FAULT; if the post fails, set HS_PEND_FAULT
+ * (the last code wins). */
 void hs_isr_fault(uint32_t code);
+
+/* Bytes are waiting in the receive ring: poll the process. */
+void hs_isr_rx_ready(void);
 
 /*---------------------------------------------------------------------------*/
 /* Hardware layer                                                            */
@@ -76,9 +81,15 @@ void hs_hw_uart_release(void);
 /* Receiver timeout, in milliseconds. */
 void hs_hw_uart_set_rto(uint32_t ms);
 
-/* IDLE reception into the ring: start, stop. */
+/* IDLE reception into the ring: start (drops stale bytes and errors), stop. */
 void hs_hw_rx_ring_start(void);
 void hs_hw_rx_ring_stop(void);
+
+/* The ring, filled by the USART ISR: take the oldest byte (returns 1, or 0
+ * when empty), drop everything waiting, count bytes lost to a full ring. */
+int hs_hw_rx_getc(uint8_t *b);
+void hs_hw_rx_flush(void);
+uint32_t hs_hw_rx_drops(void);
 
 /* RX DMA of the tensor: arm, bytes still to come, abort; receiver off. */
 int hs_hw_rx_tensor_arm(void *dst, uint32_t len);

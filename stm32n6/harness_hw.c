@@ -10,8 +10,9 @@
  * HPDMA1 channels: 1 receives the tensor, 2 sends replies, 3 feeds the CRC
  * unit.  Channel 0 belongs to tiku_dma_arch.c.
  *
- * STATUS: R2.  UART set-up and the TX channel work; reception (R3), the CRC
- * DMA (R4) and the tensor RX DMA (R5) are still stubs marked TODO. */
+ * STATUS: R3.  UART set-up, the TX channel and IDLE reception (RX ring, receiver
+ * timeout, USART1 ISR) work; the CRC DMA (R4) and the tensor RX DMA (R5) are
+ * still stubs marked TODO. */
 #include "tiku.h"
 
 #if defined(TIKU_APP_STM32N6570_DK_HARNESS)
@@ -47,9 +48,19 @@
 #define HS_USART_CLEAR  (STM32N6_USART_ICR_ORECF | STM32N6_USART_ICR_FECF | \
                          STM32N6_USART_ICR_NECF | STM32N6_USART_ICR_TCCF | \
                          STM32N6_USART_ICR_RTOCF)
+/* The receive flags alone: TC is left for hs_uart_drain(). */
+#define HS_USART_RXCLEAR (HS_USART_CLEAR & ~STM32N6_USART_ICR_TCCF)
+
+#define HS_RING_SIZE    256U    /* power of two */
 
 static uint32_t hs_baud;
 static uint8_t  hs_uart_secure;
+
+/* IDLE receive ring: the USART ISR writes head, the process writes tail. */
+static volatile uint8_t  hs_ring[HS_RING_SIZE];
+static volatile uint16_t hs_ring_head;
+static volatile uint16_t hs_ring_tail;
+static volatile uint32_t hs_ring_drops;     /* bytes lost to a full ring */
 
 /*---------------------------------------------------------------------------*/
 /* Helpers                                                                   */
@@ -123,9 +134,9 @@ static int hs_uart_make_secure(void) {
 /*---------------------------------------------------------------------------*/
 
 /* 8N1, FIFO on, no flow control.  tiku_uart_init() already set the pins, the
- * HSI kernel clock and the APB2 clock; only the registers change here.  Line
- * error interrupts (CR3.EIE) and the USART1 NVIC line wait for the USART ISR
- * (R3): with only a stub handler, a framing error would retrigger forever. */
+ * HSI kernel clock and the APB2 clock; only the registers change here.  The
+ * receiver stays off (and so silent) until hs_hw_rx_ring_start(); line errors
+ * interrupt from here on. */
 uint32_t hs_hw_uart_init(uint32_t baud) {
     uint32_t div;
     uint32_t clk;
@@ -151,28 +162,33 @@ uint32_t hs_hw_uart_init(uint32_t baud) {
 
     TIKU_REG32(STM32N6_USART_CR1(HS_UART))   = 0UL;    /* UE off first */
     TIKU_REG32(STM32N6_USART_CR2(HS_UART))   = STM32N6_USART_CR2_RTOEN;
-    TIKU_REG32(STM32N6_USART_CR3(HS_UART))   = STM32N6_USART_CR3_DDRE |
+    TIKU_REG32(STM32N6_USART_CR3(HS_UART))   = STM32N6_USART_CR3_EIE |
+                                               STM32N6_USART_CR3_DDRE |
                                                STM32N6_USART_CR3_DMAT;
     TIKU_REG32(STM32N6_USART_PRESC(HS_UART)) = 0UL;
     TIKU_REG32(STM32N6_USART_BRR(HS_UART))   = brr;
-    TIKU_REG32(STM32N6_USART_RTOR(HS_UART))  = 0UL;    /* hs_hw_uart_set_rto */
+    TIKU_REG32(STM32N6_USART_RTOR(HS_UART))  = baud / 10U;  /* 100 ms until
+                                                             hs_hw_uart_set_rto */
     TIKU_REG32(STM32N6_USART_ICR(HS_UART))   = HS_USART_CLEAR;
     TIKU_REG32(STM32N6_USART_CR1(HS_UART))   = STM32N6_USART_CR1_FIFOEN |
                                                STM32N6_USART_CR1_TE |
-                                               STM32N6_USART_CR1_RE |
                                                STM32N6_USART_CR1_UE;
+    hs_ring_head = 0U;
+    hs_ring_tail = 0U;
 
     /* TX channel. */
     TIKU_REG32(STM32N6_RCC_AHB5ENR) |= STM32N6_RCC_AHB5ENR_HPDMA1;
     (void)TIKU_REG32(STM32N6_RCC_AHB5ENR);
     hs_dma_channel_setup(HS_CH_TX);
     hs_nvic_enable(STM32N6_IRQ_GPDMA1_CH(HS_CH_TX));
+    hs_nvic_enable(STM32N6_IRQ_USART1);
     return 0U;
 }
 
 /* Channels and interrupts off, USART1 non-secure again and back in the
  * console's configuration. */
 void hs_hw_uart_release(void) {
+    hs_nvic_disable(STM32N6_IRQ_USART1);
     hs_nvic_disable(STM32N6_IRQ_GPDMA1_CH(HS_CH_TX));
     hs_dma_channel_stop(HS_CH_TX);
     if (!hs_uart_secure) {
@@ -189,21 +205,64 @@ void hs_hw_uart_release(void) {
 
 /* Receiver timeout, in milliseconds: RTOR = ms * baud / 1000 bit times. */
 void hs_hw_uart_set_rto(uint32_t ms) {
-    (void)ms;       /* TODO (R3): RTOR = (uint32_t)((uint64_t)ms * hs_baud / 1000) */
+    uint64_t bits = (uint64_t)ms * hs_baud / 1000U;
+
+    if (bits < 1U) {
+        bits = 1U;
+    }
+    if (bits > STM32N6_USART_RTOR_RTO_MSK) {
+        bits = STM32N6_USART_RTOR_RTO_MSK;      /* about 18 s at 921600 */
+    }
+    TIKU_REG32(STM32N6_USART_RTOR(HS_UART)) = (uint32_t)bits;
 }
 
 /*---------------------------------------------------------------------------*/
-/* Receive (TODO: R3, R5)                                                    */
+/* Receive                                                                   */
 /*---------------------------------------------------------------------------*/
 
-/* IDLE reception: RE on, RXFNE interrupt into hs_ring, RTO interrupt on. */
+/* IDLE reception: receiver on, RXFNE interrupt into the ring, RTO interrupt
+ * on.  Interrupts are masked while the FIFO and the flags are cleared, so the
+ * ISR never sees a half-reset receiver. */
 void hs_hw_rx_ring_start(void) {
-    /* TODO: drain RDR, clear ORE/FE/NE/RTOF, RE = 1, RXFNEIE = 1, RTOIE = 1 */
+    const uint32_t irqs = STM32N6_USART_CR1_RXFNEIE | STM32N6_USART_CR1_RTOIE;
+
+    TIKU_REG32(STM32N6_USART_CR1(HS_UART)) &= ~irqs;
+    for (unsigned long spins = HS_SPINS; spins > 0UL; --spins) {
+        if ((TIKU_REG32(STM32N6_USART_ISR(HS_UART)) &
+             STM32N6_USART_ISR_RXFNE) == 0UL) {
+            break;
+        }
+        (void)TIKU_REG32(STM32N6_USART_RDR(HS_UART));
+    }
+    TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = HS_USART_RXCLEAR;
+    TIKU_REG32(STM32N6_USART_CR1(HS_UART)) |=
+        STM32N6_USART_CR1_RE | irqs;
 }
 
 /* Stop IDLE reception (RXFNE interrupt off).  RE and RTO stay on. */
 void hs_hw_rx_ring_stop(void) {
-    /* TODO: RXFNEIE = 0 */
+    TIKU_REG32(STM32N6_USART_CR1(HS_UART)) &= ~STM32N6_USART_CR1_RXFNEIE;
+}
+
+/* Take the oldest byte from the ring, or return 0 when it is empty. */
+int hs_hw_rx_getc(uint8_t *b) {
+    const uint16_t tail = hs_ring_tail;
+
+    if (tail == hs_ring_head) {
+        return 0;
+    }
+    *b = hs_ring[tail];
+    hs_ring_tail = (uint16_t)((tail + 1U) & (HS_RING_SIZE - 1U));
+    return 1;
+}
+
+/* Drop every byte waiting in the ring. */
+void hs_hw_rx_flush(void) {
+    hs_ring_tail = hs_ring_head;
+}
+
+uint32_t hs_hw_rx_drops(void) {
+    return hs_ring_drops;
 }
 
 /* Arm the RX DMA: USART1 RDR -> dst, len bytes, then CR3.DMAR = 1.  RTO stays
@@ -211,7 +270,10 @@ void hs_hw_rx_ring_stop(void) {
 int hs_hw_rx_tensor_arm(void *dst, uint32_t len) {
     (void)dst;
     (void)len;
-    return 0;       /* TODO */
+    /* TODO (R5).  Until then refuse: the harness answers IMAGE_HDR with
+     * ERROR(INTERNAL) and stays in IDLE, instead of waiting for a DMA that
+     * was never started. */
+    return -1;
 }
 
 /* Bytes the RX DMA has still to write (0 once it is complete). */
@@ -224,10 +286,13 @@ void hs_hw_rx_tensor_abort(void) {
     /* TODO */
 }
 
-/* RUN: receiver off (RE = 0, RTOIE = 0, DMAR = 0), so no UART interrupt
- * reaches the timed regions. */
+/* RUN: receiver off (RE = 0, RXFNEIE = 0, RTOIE = 0), so no UART interrupt
+ * reaches the timed regions.  TODO (R5): also CR3.DMAR = 0. */
 void hs_hw_rx_disable(void) {
-    /* TODO */
+    TIKU_REG32(STM32N6_USART_CR1(HS_UART)) &=
+        ~(STM32N6_USART_CR1_RE | STM32N6_USART_CR1_RXFNEIE |
+          STM32N6_USART_CR1_RTOIE);
+    TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = STM32N6_USART_ICR_RTOCF;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -297,13 +362,63 @@ void tiku_stm32n6_gpdma_ch2_isr(void) {
     }
 }
 
-/* USART1 interrupt.  TODO (R3): rename to tiku_stm32n6_usart1_isr. */
-void hs_usart1_isr(void) {
-    /* TODO, in this order:
-     *  - FE / NE / ORE: clear, hs_isr_fault(HS_FAULT_USART_*)
-     *  - RTOF: clear, hs_isr_post(HS_EV_RX_GAP, HS_PEND_RX_GAP)
-     *  - RXFNE (IDLE only): while RXFNE, push RDR into hs_ring (count a drop
-     *    when full), then tiku_process_poll(&harness_process) */
+/* USART1 interrupt: line errors, received bytes, receiver timeout.
+ *
+ * Bytes are handled before the timeout so a gap event never overtakes the
+ * bytes that came just before it: RTOF is read in the same snapshot as the
+ * flags, so every byte received before it is in the FIFO when the loop runs.
+ * In FIFO mode FE and NE belong to the byte at the front of the FIFO; that
+ * byte still goes into the ring, and the packet CRCs reject it. */
+void tiku_stm32n6_usart1_isr(void) {
+    const uint32_t isr = TIKU_REG32(STM32N6_USART_ISR(HS_UART));
+    const uint32_t cr1 = TIKU_REG32(STM32N6_USART_CR1(HS_UART));
+    const uint32_t err = isr & (STM32N6_USART_ISR_ORE | STM32N6_USART_ISR_FE |
+                                STM32N6_USART_ISR_NE);
+
+    if (err != 0UL) {
+        uint32_t code;
+
+        if (err & STM32N6_USART_ISR_ORE) {
+            code = HS_FAULT_USART_ORE;
+        } else if (err & STM32N6_USART_ISR_FE) {
+            code = HS_FAULT_USART_FE;
+        } else {
+            code = HS_FAULT_USART_NE;
+        }
+        TIKU_REG32(STM32N6_USART_ICR(HS_UART)) =
+            STM32N6_USART_ICR_FECF | STM32N6_USART_ICR_NECF |
+            STM32N6_USART_ICR_ORECF;
+        hs_isr_fault(code);
+    }
+
+    if (cr1 & STM32N6_USART_CR1_RXFNEIE) {
+        uint16_t head = hs_ring_head;
+        int got = 0;
+
+        while (TIKU_REG32(STM32N6_USART_ISR(HS_UART)) &
+               STM32N6_USART_ISR_RXFNE) {
+            const uint8_t b =
+                (uint8_t)TIKU_REG32(STM32N6_USART_RDR(HS_UART));
+            const uint16_t next = (uint16_t)((head + 1U) & (HS_RING_SIZE - 1U));
+
+            got = 1;
+            if (next == hs_ring_tail) {
+                ++hs_ring_drops;        /* full: lose the newest byte */
+            } else {
+                hs_ring[head] = b;
+                head = next;
+            }
+        }
+        hs_ring_head = head;
+        if (got) {
+            hs_isr_rx_ready();
+        }
+    }
+
+    if ((cr1 & STM32N6_USART_CR1_RTOIE) && (isr & STM32N6_USART_ISR_RTOF)) {
+        TIKU_REG32(STM32N6_USART_ICR(HS_UART)) = STM32N6_USART_ICR_RTOCF;
+        hs_isr_post(HS_EV_RX_GAP, HS_PEND_RX_GAP);
+    }
 }
 
 /* RX DMA transfer complete (last node) or error.  TODO (R5): rename to

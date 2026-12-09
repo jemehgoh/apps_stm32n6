@@ -114,7 +114,6 @@ _Static_assert(HS_MAX_DET >= 1 && HS_MAX_DET + 1 <= EDGE_PP_MAX_OUT,
 #define HS_MODEL_PATH           "/data/npu/network_rel.bin"
 #define HS_NPU_TIMEOUT_TICKS    TIKU_CLOCK_SECOND
 
-#define HS_RX_RING_SIZE         256U    /* power of two */
 #define HS_HDR_SIZE             ((uint32_t)sizeof(pkt_hdr_t))
 #define HS_RESULT_MAX           ((uint32_t)sizeof(result_hdr_t) + \
                                  (uint32_t)sizeof(det_t) * HS_MAX_DET + \
@@ -159,15 +158,11 @@ static struct {
     uint8_t   tx_busy;
     uint32_t  pend_len;
 
-    /* diagnostics, readable with a debugger */
-    uint32_t  rx_ring_drops;
+    /* diagnostics, readable with a debugger (ring drops: hs_hw_rx_drops()) */
     uint32_t  tx_drops;
     uint32_t  post_fails;
 } hs;
 
-static volatile uint8_t  hs_ring[HS_RX_RING_SIZE];
-static volatile uint16_t hs_ring_head;          /* written by the USART ISR */
-static uint16_t          hs_ring_tail;          /* read by the process */
 static volatile uint32_t hs_irq_pending;
 static volatile uint32_t hs_fault_code;         /* last fault, from an ISR */
 
@@ -254,8 +249,15 @@ void hs_isr_post(tiku_event_t ev, uint32_t pend_bit) {
 
 void hs_isr_fault(uint32_t code) {
     hs_fault_code = code;
-    (void)tiku_process_post(&harness_process, HS_EV_FAULT,
-                            (tiku_event_data_t)(uintptr_t)code);
+    if (!tiku_process_post(&harness_process, HS_EV_FAULT,
+                           (tiku_event_data_t)(uintptr_t)code)) {
+        hs_irq_pending |= HS_PEND_FAULT;        /* replayed with hs_fault_code */
+        tiku_process_poll(&harness_process);
+    }
+}
+
+void hs_isr_rx_ready(void) {
+    tiku_process_poll(&harness_process);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -370,7 +372,7 @@ static void hs_parser_reset(void) {
 static void hs_enter_idle(void) {
     hs.state = ST_IDLE;
     hs_parser_reset();
-    hs_ring_tail = hs_ring_head;        /* drop anything left in the ring */
+    hs_hw_rx_flush();                   /* drop anything left in the ring */
     hs_hw_rx_ring_start();
 }
 
@@ -379,7 +381,7 @@ static void hs_start_tensor_rx(uint16_t seq) {
     ready_t r;
 
     hs_hw_rx_ring_stop();
-    hs_ring_tail = hs_ring_head;
+    hs_hw_rx_flush();
     if (hs_hw_rx_tensor_arm(hs_in_buf, hs.img.tensor_len) != 0) {
         hs_send_error(seq, ERR_INTERNAL, HS_FAULT_DMA_RX);
         hs_enter_idle();
@@ -780,9 +782,19 @@ static void hs_on_init(void) {
 }
 
 static void hs_on_rx_gap(void);
+static void hs_on_fault(uint32_t code);
 static void hs_on_tensor_done(void);
 static void hs_on_crc_done(void);
 static void hs_on_tx_done(void);
+
+/* Feed the ring to the parser (IDLE only). */
+static void hs_drain_ring(void) {
+    uint8_t b;
+
+    while (hs.state == ST_IDLE && hs_hw_rx_getc(&b)) {
+        hs_parse_byte(b);
+    }
+}
 
 /* TIKU_EVENT_POLL: replay completions whose post failed, then feed the ring
  * to the parser (IDLE only). */
@@ -797,13 +809,9 @@ static void hs_on_rx_data(void) {
     if (pend & HS_PEND_TENSOR_DONE) hs_on_tensor_done();
     if (pend & HS_PEND_CRC_DONE)    hs_on_crc_done();
     if (pend & HS_PEND_RX_GAP)      hs_on_rx_gap();
+    if (pend & HS_PEND_FAULT)       hs_on_fault(hs_fault_code);
 
-    while (hs.state == ST_IDLE && hs_ring_tail != hs_ring_head) {
-        uint8_t b = hs_ring[hs_ring_tail];
-
-        hs_ring_tail = (uint16_t)((hs_ring_tail + 1U) & (HS_RX_RING_SIZE - 1U));
-        hs_parse_byte(b);
-    }
+    hs_drain_ring();
 }
 
 /* HS_EV_RX_GAP: the line went quiet for rx_timeout_ms after a byte. */
@@ -812,7 +820,14 @@ static void hs_on_rx_gap(void) {
 
     switch (hs.state) {
     case ST_IDLE:
-        /* A header or payload stopped part-way: resynchronise, no error. */
+        /* The gap event can overtake the POLL that carries the last bytes
+         * before it: parse what is in the ring first, so a packet that ended
+         * just before the gap is not thrown away.  Then drop what is left of
+         * a header or payload that stopped part-way: resynchronise, no error.
+         * (Bytes that arrive after the gap but before this runs are counted
+         * with the old packet; its CRC rejects it and the magic search
+         * recovers.) */
+        hs_drain_ring();
         hs_parser_reset();
         break;
     case ST_RX_TENSOR:
