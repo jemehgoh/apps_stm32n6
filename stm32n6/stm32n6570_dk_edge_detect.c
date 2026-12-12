@@ -768,6 +768,7 @@ static int edge_npu_setup(void) {
     edge_pp_in.data = (const int8_t *)edge_nn.out_buf[0];
     edge_pp_in.scale = edge_io.outputs[0].scale;
     edge_pp_in.zero_point = edge_io.outputs[0].zero_point;
+    edge_pp_in.input_size = (int)NN_W;
     TIKU_PRINTF("edge: decode score_thr_pct=%d iou_pct=%d max_out=%d\n",
                 (int)(EDGE_SCORE_THR * 100.0f + 0.5f),
                 (int)(EDGE_NMS_IOU * 100.0f + 0.5f), (int)EDGE_MAX_DETS);

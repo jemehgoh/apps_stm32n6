@@ -123,6 +123,14 @@ _Static_assert(HS_MAX_DET >= 1 && HS_MAX_DET + 1 <= EDGE_PP_MAX_OUT,
 #ifndef HS_DEPLOY_SCORE_FLOOR
 #define HS_DEPLOY_SCORE_FLOOR   0.50f
 #endif
+/* Detections kept by the timed (deployed) post-processing stage: the live edge
+ * app's cap, EDGE_MAX_DETS = the default EDGE_PP_MAX_OUT of 16.  A literal, not
+ * EDGE_PP_MAX_OUT: a max_det 100 build raises that to 101, and the timed stage
+ * must still cost what the deployed system costs. */
+#ifndef HS_DEPLOY_MAX_OUT
+#define HS_DEPLOY_MAX_OUT       16
+#endif
+_Static_assert(HS_DEPLOY_MAX_OUT >= 1, "the deployed stage keeps at least one box");
 #define HS_DEFAULT_RX_TIMEOUT_MS 100U
 
 /* Firmware identity for HELLO: HS_GIT_SHA is the 40-hex-digit commit, passed
@@ -207,7 +215,9 @@ static const void         *hs_run_in[TIKU_NPU_MODEL_MAX_IO];
 static void               *hs_run_out[TIKU_NPU_MODEL_MAX_IO];
 static struct tiku_timer   hs_npu_timer;
 
-/* Pipeline results for the image in RUN */
+/* Pipeline results for the image in RUN: the deployed (timed) stage's
+ * detections, and the eval stage's, which RESULT returns. */
+static edge_det_t hs_deploy[HS_DEPLOY_MAX_OUT];
 static edge_det_t hs_dets[HS_MAX_DET + 1];
 #if HS_N_FEATURES > 0
 static float hs_feat[HS_N_FEATURES];
@@ -253,12 +263,21 @@ static void hs_prof_start(void) {
     tiku_prof_enable((hs.cfg.flags & CFG_FLAG_PROFILE) ? 1 : 0);
 }
 
+/* The Neural-ART clock (IC6), read from RCC now, not assumed: the clock tree
+ * can change between boots (TIKU_STM32N6_NPU_CLK_800) and by `freq`. */
+static uint32_t hs_npu_hz(void) {
+    tiku_stm32n6_clock_t clk;
+
+    tiku_cpu_stm32n6_clock_probe(&clk);
+    return (uint32_t)clk.npu_hz;
+}
+
 /* Fill timing_t and clear the counters, once per image. */
 static void hs_prof_snapshot(timing_t *out) {
     tiku_prof_snapshot_t s;
 
     tiku_prof_snapshot(&s);
-    hs_timing_fill(out, &s, 0U);    /* TODO: read the NPU clock from RCC */
+    hs_timing_fill(out, &s, hs_npu_hz());
 }
 
 /*---------------------------------------------------------------------------*/
@@ -430,6 +449,7 @@ static void hs_log_flush_stash(void) {
 #if HS_DEBUG_STATS
 static struct {
     uint32_t ore, fe, ne, dma_rx, dma_crc, dma_tx, other;
+    uint32_t deploy_diff;       /* RESULTs sent with RES_STATUS_DEPLOY_DIFFERS */
     uint32_t last_code;
     uint8_t  last_state;
 } hs_stats;
@@ -454,14 +474,15 @@ static void hs_stats_send(void) {
     (void)snprintf(msg, sizeof msg,
         "stats: ore %lu fe %lu ne %lu dma_rx %lu dma_crc %lu dma_tx %lu "
         "other %lu last 0x%lx state %u ring_drops %lu tx_drops %lu "
-        "post_fails %lu rto %lu",
+        "post_fails %lu rto %lu deploy_diff %lu",
         (unsigned long)hs_stats.ore, (unsigned long)hs_stats.fe,
         (unsigned long)hs_stats.ne, (unsigned long)hs_stats.dma_rx,
         (unsigned long)hs_stats.dma_crc, (unsigned long)hs_stats.dma_tx,
         (unsigned long)hs_stats.other, (unsigned long)hs_stats.last_code,
         (unsigned)hs_stats.last_state, (unsigned long)hs_hw_rx_drops(),
         (unsigned long)hs.tx_drops, (unsigned long)hs.post_fails,
-        (unsigned long)hs_hw_rto_count());
+        (unsigned long)hs_hw_rto_count(),
+        (unsigned long)hs_stats.deploy_diff);
     hs_log(1U, msg);
 }
 #endif /* HS_DEBUG_STATS */
@@ -783,7 +804,8 @@ static void hs_step_diag(const char *step, int rc) {
 
 /* Bind and load the model; check it takes one int8 planar [1,3,H,W] tensor
  * (protocol section 6.1: the RX DMA writes it straight into the input buffer)
- * and gives the one int8 [1,756,85] output the decoder reads. */
+ * and gives the one int8 [1,rows,85] output the decoder reads (rows from the
+ * input side, EDGE_PP_ROWS_FOR). */
 static int hs_model_setup(void) {
     const tiku_npu_tensor_t *t;
     int rc = tiku_npu_init();
@@ -810,7 +832,8 @@ static int hs_model_setup(void) {
     t = &hs_io.inputs[0];
     if (hs_io.input_count != 1U || t->type != TIKU_NPU_TENSOR_INT8 ||
         t->rank != 4U || t->shape[0] != 1U || t->shape[1] != 3U ||
-        t->shape[2] > 0xFFFFU || t->shape[3] > 0xFFFFU) {
+        t->shape[2] != t->shape[3] || t->shape[3] > 0xFFFFU ||
+        !EDGE_PP_SIZE_OK((int)t->shape[3])) {
         hs_tensor_diag("input", t, hs_io.input_count);
         return -3;
     }
@@ -822,11 +845,26 @@ static int hs_model_setup(void) {
 
     t = &hs_io.outputs[0];
     if (hs_io.output_count != 1U || t->type != TIKU_NPU_TENSOR_INT8 ||
-        t->rank != 3U || t->shape[1] != EDGE_PP_ROWS ||
+        t->rank != 3U ||
+        t->shape[1] != (uint32_t)EDGE_PP_ROWS_FOR((int)hs.hello.in_width) ||
         t->shape[2] != EDGE_PP_ROW || !(t->scale > 0.0f)) {
         hs_tensor_diag("output", t, hs_io.output_count);
         return -4;
     }
+#ifndef HS_ALLOW_SMALL_CAND
+    /* One candidate slot per output row, or the deployed list can differ from
+     * the start of the eval list (see hs_deploy_matches).  tikuharness build
+     * sets EDGE_PP_MAX_CAND from the model; HS_ALLOW_SMALL_CAND opts out, for
+     * studies of a candidate cap. */
+    if ((uint32_t)EDGE_PP_MAX_CAND < t->shape[1]) {
+        (void)snprintf(hs_model_diag, sizeof hs_model_diag,
+                       "model setup: candidate buffer %d < %lu output rows "
+                       "(build with -DEDGE_PP_MAX_CAND=%lu)",
+                       (int)EDGE_PP_MAX_CAND, (unsigned long)t->shape[1],
+                       (unsigned long)t->shape[1]);
+        return -4;
+    }
+#endif
     hs_in_buf = tiku_npu_model_io_buffer(&hs_model, 0, 0U);
     hs_out_buf = tiku_npu_model_io_buffer(&hs_model, 1, 0U);
     if (hs_in_buf == NULL || hs_out_buf == NULL) {
@@ -838,6 +876,7 @@ static int hs_model_setup(void) {
     hs_pp_in.data = (const int8_t *)hs_out_buf;
     hs_pp_in.scale = t->scale;
     hs_pp_in.zero_point = t->zero_point;
+    hs_pp_in.input_size = (int)hs.hello.in_width;
     return 0;
 }
 
@@ -862,7 +901,7 @@ static void hs_hello_init(void) {
     }
 #endif
     hs.hello.cpu_hz = (uint32_t)tiku_cpu_stm32n6_clock_get_hz();
-    hs.hello.npu_hz = 0U;       /* TODO: read the NPU clock from RCC */
+    hs.hello.npu_hz = hs_npu_hz();
     hs.hello.in_channels = 3U;
     /* A model that failed the checks reports format 0: the host refuses it. */
     hs.hello.in_format = hs.model_ok ? FMT_INT8_RGB_PLANAR : 0U;
@@ -1355,10 +1394,50 @@ static void hs_on_crc_done(void) {
     }
 }
 
-/* TIKU_EVENT_NPU_DONE: decode, NMS, features, discriminator; send RESULT. */
+/* True if the deployed stage's detections are the start of the eval stage's:
+ * the eval detections at or above the deployed floor, at most
+ * HS_DEPLOY_MAX_OUT of them, field by field (protocol section 5.7).  By
+ * construction they are, except when equal scores order differently because
+ * the eval stage filled its candidate buffer (edge_pp_run replaces the weakest
+ * candidate, which reorders it).  Build with -DEDGE_PP_MAX_CAND=<output rows>
+ * (tikuharness build does; hs_model_setup refuses a smaller buffer) and the
+ * buffer never fills, so this cannot fail; with the default 128 it did on 29
+ * of 200 COCO images at 192. */
+static int hs_deploy_matches(const edge_det_t *dep, int n_dep,
+                             const edge_det_t *ev, int n_ev, int ev_capped,
+                             float floor) {
+    int m = 0;
+    int i;
+
+    /* edge_pp_run keeps scores strictly above its floor. */
+    while (m < n_ev && m < HS_DEPLOY_MAX_OUT && ev[m].score > floor) {
+        ++m;
+    }
+    if (m == n_ev && ev_capped && n_dep > m) {
+        /* The eval list was cut at max_det (below HS_DEPLOY_MAX_OUT): only
+         * its m entries can be compared. */
+        n_dep = m;
+    }
+    if (m != n_dep) {
+        return 0;
+    }
+    for (i = 0; i < n_dep; ++i) {
+        if (dep[i].x1 != ev[i].x1 || dep[i].y1 != ev[i].y1 ||
+            dep[i].x2 != ev[i].x2 || dep[i].y2 != ev[i].y2 ||
+            dep[i].score != ev[i].score || dep[i].cls != ev[i].cls) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* TIKU_EVENT_NPU_DONE: the timed deployed stage (decode and NMS at the deployed
+ * floor, features, discriminator), then the untimed eval stage (decode and NMS
+ * at the eval floor, the detections RESULT returns); send RESULT. */
 static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
     int model_err;
     int n;
+    int n_dep;
     uint16_t status = 0U;
     uint16_t n_feat = 0U;
     uint16_t rflags = 0U;
@@ -1378,20 +1457,16 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
         return;
     }
 
-    /* Decode and NMS down to the eval floor; one extra slot detects
-     * truncation. */
+    /* Deployed stage, timed: decode and NMS as the live app does them, at the
+     * deployed floor, keeping at most HS_DEPLOY_MAX_OUT. */
     tiku_prof_begin(HS_REGION_NMS);
-    n = edge_pp_run(&hs_pp_in, hs.cfg.score_floor_eval, hs.cfg.nms_iou,
-                    hs_dets, (int)hs.cfg.max_det + 1);
+    n_dep = edge_pp_run(&hs_pp_in, hs.cfg.score_floor_deploy, hs.cfg.nms_iou,
+                        hs_deploy, HS_DEPLOY_MAX_OUT);
     tiku_prof_end(HS_REGION_NMS);
-    if (n > (int)hs.cfg.max_det) {
-        n = (int)hs.cfg.max_det;
-        status |= RES_STATUS_TRUNC;
-    }
 
     if (hs.cfg.flags & (CFG_FLAG_FEATURES | CFG_FLAG_DISC)) {
         tiku_prof_begin(HS_REGION_FEAT);
-        n_feat = hs_features(hs_dets, n, hs.cfg.score_floor_deploy);
+        n_feat = hs_features(hs_deploy, n_dep, hs.cfg.score_floor_deploy);
         tiku_prof_end(HS_REGION_FEAT);
     }
     if ((hs.cfg.flags & CFG_FLAG_DISC) && HS_HAVE_DISC) {
@@ -1405,6 +1480,25 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
         n_feat = 0U;
     }
     tiku_prof_enable(0);
+
+    /* Eval stage, untimed: decode and NMS down to the eval floor, the
+     * detections RESULT returns; one extra slot detects truncation.  The NPU
+     * output is still intact: the tensor DMA is re-armed only by the next
+     * IMAGE_HDR, after this RESULT. */
+    n = edge_pp_run(&hs_pp_in, hs.cfg.score_floor_eval, hs.cfg.nms_iou,
+                    hs_dets, (int)hs.cfg.max_det + 1);
+    if (n > (int)hs.cfg.max_det) {
+        n = (int)hs.cfg.max_det;
+        status |= RES_STATUS_TRUNC;
+    }
+    if (!hs_deploy_matches(hs_deploy, n_dep, hs_dets, n,
+                           n == (int)hs.cfg.max_det,
+                           hs.cfg.score_floor_deploy)) {
+        status |= RES_STATUS_DEPLOY_DIFFERS;
+#if HS_DEBUG_STATS
+        ++hs_stats.deploy_diff;
+#endif
+    }
 
     if (hs.tx_busy) {
         hs_send_error(hs.seq, ERR_INTERNAL, HS_FAULT_TX_BUSY);
