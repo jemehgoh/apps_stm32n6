@@ -24,12 +24,6 @@ static const char *const edge_coco_labels[EDGE_PP_NUM_CLASSES] = {
     "hair drier", "toothbrush",
 };
 
-/* Grids in output order: rows 0..575, 576..719, 720..755. */
-static const struct {
-    uint8_t grid;
-    uint8_t stride;
-} pp_scales[3] = { { 24U, 8U }, { 12U, 16U }, { 6U, 32U } };
-
 static edge_det_t pp_cand[EDGE_PP_MAX_CAND];
 
 const char *edge_pp_label(unsigned cls) {
@@ -63,11 +57,13 @@ int edge_pp_run(const edge_pp_input_t *in, float score_thr, float iou_thr,
     const float sc = in->scale;
     const int32_t zp = in->zero_point;
     const int8_t *row = in->data;
+    const int size = in->input_size;
+    const float limit = (float)size;
     int32_t obj_q_min;
     int n = 0;
-    int h;
+    int stride;
 
-    if (sc <= 0.0f || max_out <= 0) {
+    if (sc <= 0.0f || max_out <= 0 || !EDGE_PP_SIZE_OK(size)) {
         return 0;
     }
     /* score = obj * cls, and a sigmoided cls requantised with this scale is at
@@ -75,9 +71,11 @@ int edge_pp_run(const edge_pp_input_t *in, float score_thr, float iou_thr,
      * score_thr / (1 + sc) can never pass: reject it on the integer value. */
     obj_q_min = zp + (int32_t)floorf(score_thr / ((1.0f + sc) * sc)) + 1;
 
-    for (h = 0; h < 3; ++h) {
-        const int g = (int)pp_scales[h].grid;
-        const float stride = (float)pp_scales[h].stride;
+    /* Grids in output order: stride 8, 16, 32, each row-major in (y, x). */
+    for (stride = EDGE_PP_STRIDE_MIN; stride <= EDGE_PP_STRIDE_MAX;
+         stride *= 2) {
+        const int g = size / stride;
+        const float fstride = (float)stride;
         int y, x;
 
         for (y = 0; y < g; ++y) {
@@ -102,16 +100,16 @@ int edge_pp_run(const edge_pp_input_t *in, float score_thr, float iou_thr,
                 if (!(score > score_thr)) {     /* strict, as the reference */
                     continue;
                 }
-                cx = ((float)x + (float)((int32_t)row[0] - zp) * sc) * stride;
-                cy = ((float)y + (float)((int32_t)row[1] - zp) * sc) * stride;
+                cx = ((float)x + (float)((int32_t)row[0] - zp) * sc) * fstride;
+                cy = ((float)y + (float)((int32_t)row[1] - zp) * sc) * fstride;
                 w = expf(pp_clip((float)((int32_t)row[2] - zp) * sc, -10.0f,
-                                 EDGE_PP_WH_CLAMP)) * stride;
+                                 EDGE_PP_WH_CLAMP)) * fstride;
                 hh = expf(pp_clip((float)((int32_t)row[3] - zp) * sc, -10.0f,
-                                  EDGE_PP_WH_CLAMP)) * stride;
-                c.x1 = pp_clip(cx - w * 0.5f, 0.0f, EDGE_PP_INPUT_SIZE);
-                c.y1 = pp_clip(cy - hh * 0.5f, 0.0f, EDGE_PP_INPUT_SIZE);
-                c.x2 = pp_clip(cx + w * 0.5f, 0.0f, EDGE_PP_INPUT_SIZE);
-                c.y2 = pp_clip(cy + hh * 0.5f, 0.0f, EDGE_PP_INPUT_SIZE);
+                                  EDGE_PP_WH_CLAMP)) * fstride;
+                c.x1 = pp_clip(cx - w * 0.5f, 0.0f, limit);
+                c.y1 = pp_clip(cy - hh * 0.5f, 0.0f, limit);
+                c.x2 = pp_clip(cx + w * 0.5f, 0.0f, limit);
+                c.y2 = pp_clip(cy + hh * 0.5f, 0.0f, limit);
                 if (c.x2 - c.x1 < 1.0f || c.y2 - c.y1 < 1.0f) {
                     continue;
                 }
