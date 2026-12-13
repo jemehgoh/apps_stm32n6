@@ -12,7 +12,8 @@
 #define PROTO_MAGIC        0x4B54u   /* bytes 0x54 0x4B, "TK" */
 #define PROTO_MAGIC_B0     0x54u
 #define PROTO_MAGIC_B1     0x4Bu
-#define PROTO_VERSION      2u   /* 2: planar (CHW) tensor */
+#define PROTO_VERSION      3u   /* 2: planar (CHW) tensor; 3: REGION_NMS times
+                                   the deployed post-processing stage */
 #define SEQ_UNSOLICITED    0xFFFFu
 #define MAX_CTRL_PAYLOAD   64u
 #define MAX_LOG_TEXT       240u
@@ -34,6 +35,7 @@ enum { ST_IDLE = 0, ST_RX_TENSOR = 1, ST_RUN = 2 };
 #define CFG_FLAG_FEATURES    (1u << 1)
 #define CFG_FLAG_DISC        (1u << 2)
 #define RES_STATUS_TRUNC     (1u << 0)
+#define RES_STATUS_DEPLOY_DIFFERS (1u << 1)  /* deployed list isn't the eval list's start */
 #define RES_FLAG_DISC_VALID  (1u << 0)
 #define BUILD_FLAG_PROFILING (1u << 0)
 #define BUILD_FLAG_DISC      (1u << 1)
