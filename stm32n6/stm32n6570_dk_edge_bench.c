@@ -1,4 +1,4 @@
-/* STM32N6570-DK pipeline bench application (edge_bench_plan.md, step 2).
+/* STM32N6570-DK pipeline bench application (edge_bench_plan.md, steps 2-3).
  *
  * The edge_detect pipeline without the display, with stage markers on two GPIO
  * pins for an external logic analyser (Analog Discovery 2):
@@ -9,9 +9,17 @@
  * held in reset and the backlight stays off. The camera and NPU code is shared
  * with edge_detect (edge_pipeline.c).
  *
- * A kernel timer fires every EDGE_BENCH_PERIOD_MS; each tick starts one cycle,
- * EDGE_BENCH_RUNS ticks in total, then the sensor and the NPU are shut down.
- * This step is one-shot: the trigger-driven WAIT/ROUND machine is step 3.
+ * The firmware is loaded once per session. After boot it waits for a rising
+ * edge on TRIG (PE7, driven by the AD2), runs one round of EDGE_BENCH_RUNS
+ * cycles and goes back to waiting:
+ *
+ *   WAIT   sensor off, TRIG armed (edges in other states: ignored_trig)
+ *   SETTLE sensor restarted at the trigger, SETTLE_TICKS for the stream to settle
+ *   ROUND  a kernel timer fires every EDGE_BENCH_PERIOD_MS, each tick one cycle
+ *
+ * A recoverable error (cycle or post timeout, arm failure, bus/overrun) fails
+ * the round and returns to WAIT; anything else (NPU, camera start, hspi) is
+ * fatal and needs a reload. The serial log contract is in edge_bench_plan.md.
  *
  * Boundaries (all marked in the main process):
  *   B0 cycle start          period timer tick, before the Pipe1 snapshot is armed
@@ -36,6 +44,8 @@
 #include <arch/stm32n6/tiku_dcmipp_arch.h>
 #include <arch/stm32n6/tiku_device_select.h>
 #include <arch/stm32n6/tiku_gpio_arch.h>
+#include <arch/stm32n6/tiku_gpio_irq_arch.h>
+#include <hal/tiku_gpio_irq_hal.h>
 #include <arch/stm32n6/tiku_hspi_arch.h>
 #include <arch/stm32n6/tiku_npu_arch.h>
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
@@ -58,12 +68,18 @@
 #define EDGE_BENCH_PERIOD_MS    1000U
 #endif
 
-/* Step 3 experiment: run the stop / power-off / init / start / cycles
- * sequence this many times in one boot, to prove the sensor and DCMIPP can be
- * restarted. 1 is the normal one-shot run. Removed once the WAIT/ROUND
- * machine replaces it. */
-#ifndef EDGE_BENCH_RESTART_PASSES
-#define EDGE_BENCH_RESTART_PASSES 1
+/* 1 leaves the sensor streaming between rounds (more idle power, no restart
+ * before each round); 0 stops it in WAIT and restarts it at the trigger (D3).
+ * The settle wait stays either way. */
+#ifndef EDGE_BENCH_KEEP_STREAMING
+#define EDGE_BENCH_KEEP_STREAMING 0
+#endif
+
+/* Test hook: in this round number the capture timeout is one tick, shorter than
+ * any capture, so the round fails with a cycle timeout (error -6) and the
+ * recovery to WAIT can be checked. 0 never forces. */
+#ifndef EDGE_BENCH_FORCE_TIMEOUT_ROUND
+#define EDGE_BENCH_FORCE_TIMEOUT_ROUND 0U
 #endif
 
 #define SETTLE_TICKS        TIKU_CLOCK_SECOND
@@ -164,46 +180,157 @@ TIKU_PROCESS_THREAD(edge_post_process, ev, data) {
     TIKU_PROCESS_END();
 }
 
+/* ------------------------------------------------------------------------- */
+/* Round state                                                                */
+/* ------------------------------------------------------------------------- */
+
+typedef enum {
+    BENCH_WAIT = 0,     /* sensor off, TRIG armed */
+    BENCH_SETTLE,       /* sensor restarted, waiting SETTLE_TICKS */
+    BENCH_ROUND,        /* cycles running */
+} bench_state_t;
+
+/* File scope so the helpers below can reach them; only edge_main_process
+ * writes them. */
+static bench_state_t bstate;
+static edge_state_t state;              /* cycle sub-state, valid in ROUND */
+static int error;
+static uint32_t round_no;               /* counts from 1 since boot */
+static uint32_t tick;
+static uint32_t cycles_done;
+static uint32_t npu_runs;               /* cumulative since boot */
+static uint32_t skipped;
+static uint32_t got;
+static uint32_t stray;
+static uint32_t ignored_trig;           /* cumulative since boot */
+static uint32_t csi_errors;
+static int last_tick_seen;
+static int camera_on;
+static unsigned long npu_min_x10;
+static unsigned long npu_max_x10;
+
+/* CSI error breakdown, cumulative since boot, for the `edge: csi_err` line.
+ * By the bench state the event was handled in: WAIT holds the boot start/stop
+ * and every round teardown, SETTLE the round's stream start, ROUND steady
+ * streaming. By error code, and for D-PHY lane errors the CSI_SR1 flags seen
+ * (OR-ed). */
+#define BENCH_CSI_TYPES ((unsigned)DCMIPP_ERROR_CSI_DPHY_LANE + 1U)
+static uint32_t csi_by_state[3];
+static uint32_t csi_by_type[BENCH_CSI_TYPES];
+static uint32_t csi_lane_flags;
+
+static void bench_csi_account(tiku_event_data_t data) {
+    tiku_dcmipp_event_t e;
+
+    if (tiku_dcmipp_arch_event_from_data(data, &e) != TIKU_DCMIPP_OK ||
+        e.type != DCMIPP_EVENT_ERROR ||
+        e.error == DCMIPP_ERROR_AXI_TRANSFER ||
+        e.error == DCMIPP_ERROR_PIPE_OVERRUN) {
+        return;
+    }
+    ++csi_by_state[bstate];
+    if ((unsigned)e.error < BENCH_CSI_TYPES) {
+        ++csi_by_type[e.error];
+    }
+    if (e.error == DCMIPP_ERROR_CSI_DPHY_LANE) {
+        csi_lane_flags |= e.raw_status;
+    }
+}
+
+static void bench_csi_print(void) {
+    unsigned i;
+
+    TIKU_PRINTF("edge: csi_err=%u wait=%u settle=%u round=%u types=",
+                (unsigned)csi_errors, (unsigned)csi_by_state[BENCH_WAIT],
+                (unsigned)csi_by_state[BENCH_SETTLE],
+                (unsigned)csi_by_state[BENCH_ROUND]);
+    for (i = 0U; i < BENCH_CSI_TYPES; ++i) {
+        if (csi_by_type[i] != 0U) {
+            TIKU_PRINTF("%u:%u,", i, (unsigned)csi_by_type[i]);
+        }
+    }
+    TIKU_PRINTF(" lane_flags=0x%08lx\n", (unsigned long)csi_lane_flags);
+}
+
+/* Per-round counters (npu_runs, ignored_trig and csi_errors stay cumulative). */
+static void bench_round_reset(void) {
+    ++round_no;
+    tick = 0U;
+    cycles_done = 0U;
+    skipped = 0U;
+    got = 0U;
+    stray = 0U;
+    last_tick_seen = 0;
+    state = EDGE_STATE_IDLE;
+    npu_min_x10 = 0xFFFFFFFFUL;
+    npu_max_x10 = 0UL;
+}
+
+/* Power the module, program the sensor, start the receiver and the stream.
+ * 0, or the step code (-2 sensor, -3 DCMIPP setup, -4 sensor start). */
+static int bench_camera_up(void) {
+    int rc;
+
+    if (edge_sensor_init() != 0) {
+        return -2;
+    }
+    rc = edge_dcmipp_start(NULL);              /* Pipe1 only (D2) */
+    if (rc != 0) {
+        return rc == -2 ? -4 : -3;
+    }
+    camera_on = 1;
+    return 0;
+}
+
+static void bench_camera_down(void) {
+    edge_sensor_stop();
+    edge_dcmipp_stop(0);
+    edge_camera_power_off();
+    camera_on = 0;
+}
+
+/* Back to the state WAIT expects: markers low, timers off, cycle state clear,
+ * camera down unless it is meant to keep streaming. */
+static void bench_round_teardown(int keep_camera) {
+    BENCH_MARK_IDLE();
+    tiku_timer_stop(&edge_timer);
+    tiku_timer_stop(&edge_cycle_timer);
+    state = EDGE_STATE_IDLE;
+    got = 0U;
+    if (camera_on && !keep_camera) {
+        bench_camera_down();
+    }
+}
+
+/* Recoverable: the round is lost but the NPU and model are in a known state.
+ * An NPU timeout or run failure leaves the NPU unknown, and a failed camera
+ * start leaves the sensor unknown: those need a reload. */
+static int bench_error_is_fatal(int err) {
+    return !(err == -5 || err == -6 || err == -7 || err == -12);
+}
+
 TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
-    static edge_state_t state;
-    static int error;
-    static uint32_t tick;
-    static uint32_t cycles_done;
-    static uint32_t npu_runs;
-    static uint32_t skipped;
-    static uint32_t got;
-    static uint32_t stray;
-    static uint32_t csi_errors;
-    static int last_tick_seen;
-    static int finished;
-    static int pass;
     static tiku_clock_time_t t_tick;
     static uint32_t cyc_npu;
     static unsigned long cap_ms;
     static unsigned long prep_x10;
     static unsigned long npu_x10;
     static unsigned long post_x10;
-    static unsigned long npu_min_x10;
-    static unsigned long npu_max_x10;
     static unsigned long total_ms;
     struct tiku_timer *expired;
 
     TIKU_PROCESS_BEGIN();
-    (void)data;
 
+    bstate = BENCH_WAIT;
     state = EDGE_STATE_IDLE;
     error = 0;
-    tick = 0U;
-    cycles_done = 0U;
+    round_no = 0U;
     npu_runs = 0U;
-    skipped = 0U;
-    got = 0U;
-    stray = 0U;
+    ignored_trig = 0U;
     csi_errors = 0U;
-    last_tick_seen = 0;
-    finished = 0;
-    npu_min_x10 = 0xFFFFFFFFUL;
-    npu_max_x10 = 0UL;
+    camera_on = 0;
+    bench_round_reset();
+    round_no = 0U;
 
     BENCH_MARK_INIT();
     /* LCD controller held in reset, panel dark (D8): the pads must not float. */
@@ -219,14 +346,9 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
         error = -13;
     } else if ((error = edge_npu_setup()) != 0) {
         /* error holds the step code */
-    } else if (edge_sensor_init() != 0) {
-        error = -2;
     } else {
-        /* Pipe1 only: no Pipe2 hooks (plan decision D2). */
-        error = edge_dcmipp_start(NULL);
-        if (error != 0) {
-            error = error == -2 ? -4 : -3;
-        }
+        /* Prove the camera once so a wiring or sensor fault shows at boot. */
+        error = bench_camera_up();
     }
     if (error != 0) {
         TIKU_PRINTF("bench: fatal error=%d\n", error);
@@ -237,27 +359,86 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             tiku_timer_reset(&edge_timer);
         }
     }
+    if (!EDGE_BENCH_KEEP_STREAMING) {
+        bench_camera_down();
+    }
+
+    /* TRIG idles low through its pull-down (the EXTI backend leaves PUPDR
+     * alone); a rising edge starts a round. */
+    tiku_stm32n6_gpio_set_pull(TIKU_BOARD_BENCH_TRIG_PORT,
+                               TIKU_BOARD_BENCH_TRIG_PIN, 2U);
+    if (tiku_gpio_irq_arch_enable(TIKU_BOARD_BENCH_TRIG_PORT,
+                                  TIKU_BOARD_BENCH_TRIG_PIN,
+                                  TIKU_GPIO_EDGE_RISING) != TIKU_GPIO_IRQ_OK) {
+        TIKU_PRINTF("bench: fatal error=-14\n");
+        edge_fail_safe();
+        while (1) {
+            TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == TIKU_EVENT_TIMER);
+            tiku_common_led2_toggle();
+            tiku_timer_reset(&edge_timer);
+        }
+    }
 
     TIKU_PRINTF("bench: ready build=%s %s nn=%u runs=%u period_ms=%u "
-                "keep_stream=0 pipe2=0\n", __DATE__, __TIME__,
+                "keep_stream=%u pipe2=0\n", __DATE__, __TIME__,
                 (unsigned)NN_W, (unsigned)EDGE_BENCH_RUNS,
-                (unsigned)EDGE_BENCH_PERIOD_MS);
+                (unsigned)EDGE_BENCH_PERIOD_MS,
+                (unsigned)EDGE_BENCH_KEEP_STREAMING);
+    TIKU_PRINTF("edge: cpu cycles per ms=%lu\n",
+                (unsigned long)(tiku_cycles_hz() / 1000U));
 
-    pass = 1;
-    for (;;) {
-    /* Let the stream settle with the events being consumed. */
-    tiku_timer_set_event(&edge_timer, SETTLE_TICKS);
-    do {
-        TIKU_PROCESS_WAIT_EVENT();
-    } while (ev != TIKU_EVENT_TIMER);
-    TIKU_PRINTF("bench: round=%d start\n", pass);
-
-    tiku_timer_set_event(&edge_timer, PERIOD_TICKS);
-
-    while (!finished) {
+    while (1) {
         TIKU_PROCESS_WAIT_EVENT();
 
-        if (ev == TIKU_EVENT_TIMER) {
+        if (ev == TIKU_DCMIPP_EVENT_ID) {
+            bench_csi_account(data);
+        }
+
+        if (ev == TIKU_EVENT_GPIO) {
+            uint32_t pk = tiku_event_u32(ev, data);
+
+            if (TIKU_GPIO_IRQ_PORT(pk) == TIKU_BOARD_BENCH_TRIG_PORT &&
+                TIKU_GPIO_IRQ_PIN(pk) == TIKU_BOARD_BENCH_TRIG_PIN) {
+                if (bstate != BENCH_WAIT) {
+                    ++ignored_trig;
+                } else {
+                    if (round_no == 0U) {
+                        bench_csi_print();      /* the boot start and stop */
+                    }
+                    bench_round_reset();
+                    bstate = BENCH_SETTLE;
+                    if (!camera_on) {
+                        error = bench_camera_up();
+                    }
+                    if (error == 0) {
+                        tiku_timer_set_event(&edge_timer, SETTLE_TICKS);
+                    }
+                }
+            }
+        } else if (bstate == BENCH_WAIT) {
+            /* Nothing runs between rounds. A streaming sensor
+             * (EDGE_BENCH_KEEP_STREAMING) still produces DCMIPP events;
+             * they are drained and dropped. */
+            if (ev == TIKU_DCMIPP_EVENT_ID) {
+                int code;
+
+                (void)edge_dcmipp_event(data, &csi_errors, &code);
+            }
+        } else if (bstate == BENCH_SETTLE) {
+            if (ev == TIKU_EVENT_TIMER &&
+                tiku_event_timer(ev, data) == &edge_timer) {
+                TIKU_PRINTF("bench: round=%u start\n", (unsigned)round_no);
+                bstate = BENCH_ROUND;
+                tiku_timer_set_event(&edge_timer, PERIOD_TICKS);
+            } else if (ev == TIKU_DCMIPP_EVENT_ID) {
+                int code = 0;
+
+                if (edge_dcmipp_event(data, &csi_errors, &code) < 0) {
+                    TIKU_PRINTF("bench: bus/overrun error %d\n", code);
+                    error = -7;
+                }
+            }
+        } else if (ev == TIKU_EVENT_TIMER) {
             expired = tiku_event_timer(ev, data);
 
             if (expired == &edge_timer) {
@@ -284,7 +465,8 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     } else {
                         state = EDGE_STATE_CAPTURING;
                         tiku_timer_set_event(&edge_cycle_timer,
-                                             CYCLE_TIMEOUT_TICKS);
+                            round_no == EDGE_BENCH_FORCE_TIMEOUT_ROUND ?
+                            1U : CYCLE_TIMEOUT_TICKS);
                     }
                 }
             } else if (expired == &edge_cycle_timer &&
@@ -407,85 +589,42 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
         }
 
         if (error != 0) {
-            TIKU_PRINTF("bench: round=%d failed error=%d\n", pass, error);
-            edge_fail_safe();
-            while (1) {
-                TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == TIKU_EVENT_TIMER);
-                tiku_common_led2_toggle();
-                tiku_timer_reset(&edge_timer);
+            int err = error;
+
+            error = 0;
+            if (bstate != BENCH_WAIT) {
+                TIKU_PRINTF("bench: round=%u failed error=%d\n",
+                            (unsigned)round_no, err);
             }
+            if (bench_error_is_fatal(err)) {
+                TIKU_PRINTF("bench: fatal error=%d\n", err);
+                edge_fail_safe();
+                camera_on = 0;
+                while (1) {
+                    TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == TIKU_EVENT_TIMER);
+                    tiku_common_led2_toggle();
+                    tiku_timer_reset(&edge_timer);
+                }
+            }
+            /* Recoverable: the camera is torn down even when it was meant
+             * to keep streaming, so the next round restarts it. */
+            bench_round_teardown(0);
+            bstate = BENCH_WAIT;
+            bench_csi_print();
+        } else if (bstate == BENCH_ROUND && last_tick_seen &&
+                   state == EDGE_STATE_IDLE) {
+            bench_round_teardown(EDGE_BENCH_KEEP_STREAMING);
+            bstate = BENCH_WAIT;
+            TIKU_PRINTF("bench: round=%u done cycles=%u skipped=%u stray=%u "
+                        "ignored_trig=%u npu_runs=%u npu_ms_min=%lu.%lu "
+                        "npu_ms_max=%lu.%lu\n", (unsigned)round_no,
+                        (unsigned)cycles_done, (unsigned)skipped,
+                        (unsigned)stray, (unsigned)ignored_trig,
+                        (unsigned)npu_runs,
+                        npu_min_x10 / 10UL, npu_min_x10 % 10UL,
+                        npu_max_x10 / 10UL, npu_max_x10 % 10UL);
+            bench_csi_print();
         }
-
-        if (last_tick_seen && state == EDGE_STATE_IDLE) {
-            finished = 1;
-        }
-    }
-
-    if (pass >= EDGE_BENCH_RESTART_PASSES) {
-        break;
-    }
-    /* Restart experiment: tear the camera down fully, bring it back up. */
-    TIKU_PRINTF("bench: round=%d done cycles=%u skipped=%u stray=%u\n", pass,
-                (unsigned)cycles_done, (unsigned)skipped, (unsigned)stray);
-    BENCH_MARK_IDLE();
-    tiku_timer_stop(&edge_timer);
-    tiku_timer_stop(&edge_cycle_timer);
-    edge_sensor_stop();
-    edge_dcmipp_stop(0);
-    edge_camera_power_off();
-    ++pass;
-    tick = 0U;
-    cycles_done = 0U;
-    skipped = 0U;
-    stray = 0U;
-    got = 0U;
-    last_tick_seen = 0;
-    finished = 0;
-    state = EDGE_STATE_IDLE;
-    if (edge_sensor_init() != 0) {
-        error = -2;
-    } else {
-        error = edge_dcmipp_start(NULL);
-        if (error != 0) {
-            error = error == -2 ? -4 : -3;
-        }
-    }
-    if (error != 0) {
-        TIKU_PRINTF("bench: restart failed error=%d\n", error);
-        edge_fail_safe();
-        while (1) {
-            TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == TIKU_EVENT_TIMER);
-            tiku_common_led2_toggle();
-            tiku_timer_reset(&edge_timer);
-        }
-    }
-    TIKU_PRINTF("bench: restart ok, pass=%d\n", pass);
-    }
-
-    /* One-shot run complete: markers low, stop the sensor and the capture
-     * hardware, release the model and power the NPU down. */
-    BENCH_MARK_IDLE();
-    tiku_timer_stop(&edge_timer);
-    tiku_timer_stop(&edge_cycle_timer);
-    edge_sensor_stop();
-    edge_dcmipp_stop(0);
-    edge_camera_power_off();
-    {
-        int unload_rc = tiku_npu_model_unload(edge_pipeline_model());
-        int shutdown_rc = tiku_npu_shutdown();
-
-        TIKU_PRINTF("bench: round=%d done cycles=%u skipped=%u stray=%u "
-                    "ignored_trig=0 npu_runs=%u npu_ms_min=%lu.%lu "
-                    "npu_ms_max=%lu.%lu\n", pass, (unsigned)cycles_done,
-                    (unsigned)skipped, (unsigned)stray, (unsigned)npu_runs,
-                    npu_min_x10 / 10UL, npu_min_x10 % 10UL,
-                    npu_max_x10 / 10UL, npu_max_x10 % 10UL);
-        TIKU_PRINTF("edge: csi_err=%u unload=%d shutdown=%d\n",
-                    (unsigned)csi_errors, unload_rc, shutdown_rc);
-    }
-
-    while (1) {
-        TIKU_PROCESS_WAIT_EVENT();
     }
 
     TIKU_PROCESS_END();
