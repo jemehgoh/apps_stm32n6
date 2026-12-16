@@ -3,9 +3,10 @@
  * @brief Camera (IMX335 -> DCMIPP Pipe1) and NPU code shared by the
  *        STM32N6570-DK edge apps. See edge_pipeline.h.
  *
- * Moved from stm32n6570_dk_edge_detect.c; the function bodies are unchanged
- * apart from the Pipe2 hooks in edge_dcmipp_start() and the split of the old
- * edge_capture_stop() into three functions.
+ * Moved from stm32n6570_dk_edge_detect.c; since then the Pipe2 hooks in
+ * edge_dcmipp_start(), the split of the old edge_capture_stop() into three
+ * functions, and a model input side read from the model at run time (Pipe1
+ * output, frame size and input conversion follow it).
  */
 
 #include "tiku.h"
@@ -89,8 +90,9 @@ _Static_assert(EDGE_ISP_BLACK <= 255U, "black level is 8 bits");
 #define CSI_ALL_IT0         (CSI_FRAME_IT0 | CSI_ERROR_IT0 | CSI_BENIGN_IT0)
 
 /* AXISRAM1, outside the NPU's reserved AXI SRAM window (see the linker script):
- * the Pipe1 frame the CPU converts into the NN input. */
-static uint8_t edge_nn_in[NN_BYTES]
+ * the Pipe1 frame the CPU converts into the NN input. Sized for the largest
+ * supported side; the first edge_nn_frame_bytes() are used. */
+static uint8_t edge_nn_in[EDGE_NN_MAX_SIZE * EDGE_NN_MAX_SIZE * NN_CHANNELS]
     __attribute__((section(".axisram1"), aligned(64)));
 
 static uint8_t edge_sensor_streaming;
@@ -165,6 +167,9 @@ static int edge_hook(int (*fn)(void)) {
 int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
     static const edge_pipe2_hooks_t none;
     const edge_pipe2_hooks_t *h = hooks != NULL ? hooks : &none;
+    const uint32_t nn = edge_nn_size();
+    const uint32_t nn_ratio = nn != 0U ? EDGE_NN_RATIO(nn) : 0U;
+    const uint32_t nn_div = EDGE_NN_DIV(nn);
     const tiku_dcmipp_csi_config_t csi = {
         .lane_count = TIKU_DCMIPP_CSI_TWO_DATA_LANES,
         .lane_mapping = TIKU_DCMIPP_CSI_LANES_PHYSICAL,
@@ -193,13 +198,22 @@ int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
     const tiku_dcmipp_postproc_config_t pipe1_post = {
         .crop_start = NN_CROP_X | (NN_CROP_Y << 16),
         .crop_size = NN_CROP_SIZE | (NN_CROP_SIZE << 16),
-        .downsize_control = NN_DIV | (NN_DIV << 16),
-        .downsize_ratio = NN_RATIO | (NN_RATIO << 16),
-        .downsize_destination_size = NN_W | (NN_H << 16),
+        .downsize_control = nn_div | (nn_div << 16),
+        .downsize_ratio = nn_ratio | (nn_ratio << 16),
+        .downsize_destination_size = nn | (nn << 16),
         .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB888,
-        .pitch = {NN_PITCH, 0U, 0U},
+        .pitch = {nn * NN_CHANNELS, 0U, 0U},
     };
 
+    /* The Pipe1 size comes from the model: no model, no pipe. */
+    if (nn == 0U) {
+        TIKU_PRINTF("edge: dcmipp start before the model was set up\n");
+        return -1;
+    }
+    TIKU_PRINTF("edge: pipe1 crop=%u out=%ux%u ratio=%lu div=%lu pitch=%lu\n",
+                (unsigned)NN_CROP_SIZE, (unsigned)nn, (unsigned)nn,
+                (unsigned long)nn_ratio, (unsigned long)nn_div,
+                (unsigned long)(nn * NN_CHANNELS));
     if (tiku_dcmipp_arch_enable() != TIKU_DCMIPP_OK ||
         tiku_dcmipp_arch_config_csi(&csi) != TIKU_DCMIPP_OK ||
         tiku_dcmipp_arch_csi_interrupt_enable(CSI_ALL_IT0, CSI_LANE_IT1) !=
@@ -244,7 +258,7 @@ int edge_arm_nn(void) {
 
     /* Drop any stale cache lines so they cannot be evicted over the frame the
      * DCMIPP writes. */
-    tiku_stm32n6_dcache_invalidate(edge_nn_in, sizeof(edge_nn_in));
+    tiku_stm32n6_dcache_invalidate(edge_nn_in, edge_nn_frame_bytes());
     return tiku_dcmipp_arch_pipe_start_capture(PIPE1, &out1, 0U,
                                                DCMIPP_CAPTURE_SNAPSHOT) ==
            TIKU_DCMIPP_OK ? 0 : -1;
@@ -309,6 +323,14 @@ const uint8_t *edge_nn_frame(void) {
     return edge_nn_in;
 }
 
+uint32_t edge_nn_size(void) {
+    return edge_nn.size;
+}
+
+size_t edge_nn_frame_bytes(void) {
+    return (size_t)edge_nn.size * edge_nn.size * NN_CHANNELS;
+}
+
 uint32_t edge_cycles(void) {
     return tiku_cycles_now();
 }
@@ -355,12 +377,17 @@ static void edge_print_tensor(const char *kind, unsigned index,
                 (int)(t->scale * 1000000.0f));
 }
 
-/* Initialise the NPU, install the model and check it takes a 192x192x3 uint8 or
- * int8 image. Returns 0, or a negative step code. The model I/O is printed
- * either way so a mismatch can be seen. */
+/* Initialise the NPU, install the model and check it takes a square uint8 or
+ * int8 RGB image of a supported side (see edge_pipeline.h). Returns 0, or a
+ * negative step code. The model I/O is printed either way so a mismatch can be
+ * seen. edge_nn.size stays 0 unless every check passed. */
 int edge_npu_setup(void) {
     unsigned i;
-    int rc = tiku_npu_init();
+    uint32_t size;
+    int rc;
+
+    edge_nn.size = 0U;
+    rc = tiku_npu_init();
 
     if (rc != TIKU_NPU_INIT_OK && rc != TIKU_NPU_INIT_ALREADY) {
         TIKU_PRINTF("edge: npu init rc=%d\n", rc);
@@ -397,14 +424,23 @@ int edge_npu_setup(void) {
     {
         const tiku_npu_tensor_t *t = &edge_io.inputs[0];
 
-        if (t->shape[0] == 1U && t->shape[1] == NN_H && t->shape[2] == NN_W &&
+        if (t->shape[0] == 1U && t->shape[1] == t->shape[2] &&
             t->shape[3] == NN_CHANNELS) {
             edge_nn.in_nchw = 0U;
+            size = t->shape[2];
         } else if (t->shape[0] == 1U && t->shape[1] == NN_CHANNELS &&
-                   t->shape[2] == NN_H && t->shape[3] == NN_W) {
+                   t->shape[2] == t->shape[3]) {
             edge_nn.in_nchw = 1U;
+            size = t->shape[3];
         } else {
-            TIKU_PRINTF("edge: model input is not 192x192x3\n");
+            TIKU_PRINTF("edge: model input is not a square 3-channel image\n");
+            return -24;
+        }
+        if (!EDGE_PP_SIZE_OK((int)size) || size < NN_MIN_SIZE ||
+            size > EDGE_NN_MAX_SIZE) {
+            TIKU_PRINTF("edge: model input side %lu unsupported (multiple of "
+                        "32 in %u..%u)\n", (unsigned long)size,
+                        (unsigned)NN_MIN_SIZE, (unsigned)EDGE_NN_MAX_SIZE);
             return -24;
         }
         /* edge_prepare_input() computes q = pixel + zero_point, which holds
@@ -419,12 +455,13 @@ int edge_npu_setup(void) {
     }
     {
         const tiku_npu_tensor_t *t = &edge_io.outputs[0];
+        const uint32_t rows = (uint32_t)EDGE_PP_ROWS_FOR(size);
 
         if (edge_io.output_count != 1U || t->type != TIKU_NPU_TENSOR_INT8 ||
             t->rank != 3U || t->shape[0] != 1U ||
-            t->shape[1] != EDGE_OUT_ROWS || t->shape[2] != EDGE_OUT_COLS) {
-            TIKU_PRINTF("edge: model output is not one int8 [1,%u,%u]\n",
-                        (unsigned)EDGE_OUT_ROWS, (unsigned)EDGE_OUT_COLS);
+            t->shape[1] != rows || t->shape[2] != EDGE_OUT_COLS) {
+            TIKU_PRINTF("edge: model output is not one int8 [1,%lu,%u]\n",
+                        (unsigned long)rows, (unsigned)EDGE_OUT_COLS);
             return -26;
         }
     }
@@ -451,13 +488,16 @@ int edge_npu_setup(void) {
     edge_pp_in.data = (const int8_t *)edge_nn.out_buf[0];
     edge_pp_in.scale = edge_io.outputs[0].scale;
     edge_pp_in.zero_point = edge_io.outputs[0].zero_point;
-    edge_pp_in.input_size = (int)NN_W;
+    edge_pp_in.input_size = (int)size;
+    edge_nn.size = (uint16_t)size;
     TIKU_PRINTF("edge: decode score_thr_pct=%d iou_pct=%d max_out=%d\n",
                 (int)(EDGE_SCORE_THR * 100.0f + 0.5f),
                 (int)(EDGE_NMS_IOU * 100.0f + 0.5f), (int)EDGE_MAX_DETS);
-    TIKU_PRINTF("edge: model ready, input %s %s, %s order, buffer owned by "
-                "the model\n", edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ?
-                "int8" : "uint8", edge_nn.in_nchw ? "NCHW" : "NHWC",
+    TIKU_PRINTF("edge: model ready, size=%lu rows=%lu, input %s %s, %s order, "
+                "buffer owned by the model\n", (unsigned long)size,
+                (unsigned long)EDGE_PP_ROWS_FOR(size),
+                edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ? "int8" : "uint8",
+                edge_nn.in_nchw ? "NCHW" : "NHWC",
                 EDGE_NN_SWAP_RB ? "BGR" : "RGB");
     return 0;
 }
@@ -465,39 +505,52 @@ int edge_npu_setup(void) {
 /* Convert Pipe1's RGB888 frame into the model's input tensor: channel order,
  * layout (NHWC or NCHW) and quantisation (q = pixel + zero_point, clamped; the
  * ST models take 0..255 pixels with the scale folded in). */
+static inline uint8_t edge_quant(uint8_t v, int zp, int lo, int hi) {
+    int q = (int)v + zp;
+
+    return (uint8_t)(q < lo ? lo : (q > hi ? hi : q));
+}
+
+/* The model state is read into locals once: dst is a uint8_t pointer, so
+ * every store through it may alias edge_nn and would force reloads. The frame
+ * is walked by pointer, so the cost does not depend on the side being a
+ * compile-time constant. */
 void edge_prepare_input(void) {
-    const uint8_t *src = edge_nn_in;
+    const uint8_t *px = edge_nn_in;
     const int lo = edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ? -128 : 0;
     const int hi = edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ? 127 : 255;
-    uint8_t *dst = edge_nn.in_buf;
-    uint32_t y;
-    uint32_t x;
-    uint32_t c;
+    const int zp = (int)edge_nn.in_zero_point;
+    uint8_t *const dst = edge_nn.in_buf;
+    const size_t in_bytes = edge_nn.in_bytes;
+    const uint32_t plane = (uint32_t)edge_nn.size * edge_nn.size;
+    /* Source byte of model channel 0, 1, 2 within a pixel. */
+    const unsigned s0 = EDGE_NN_SWAP_RB ? 2U : 0U;
+    const unsigned s2 = EDGE_NN_SWAP_RB ? 0U : 2U;
+    uint32_t i;
 
     /* The DCMIPP wrote the frame behind the cache. */
-    tiku_stm32n6_dcache_invalidate(edge_nn_in, sizeof(edge_nn_in));
-    for (y = 0U; y < NN_H; ++y) {
-        for (x = 0U; x < NN_W; ++x) {
-            const uint8_t *px = src + (y * NN_W + x) * NN_CHANNELS;
+    tiku_stm32n6_dcache_invalidate(edge_nn_in, edge_nn_frame_bytes());
+    if (edge_nn.in_nchw) {
+        uint8_t *d0 = dst;
+        uint8_t *d1 = dst + plane;
+        uint8_t *d2 = dst + 2U * plane;
 
-            for (c = 0U; c < NN_CHANNELS; ++c) {
-                int q = (int)px[EDGE_NN_SWAP_RB ? (NN_CHANNELS - 1U - c) : c] +
-                        (int)edge_nn.in_zero_point;
-                uint32_t di = edge_nn.in_nchw ?
-                    (c * NN_H * NN_W + y * NN_W + x) :
-                    ((y * NN_W + x) * NN_CHANNELS + c);
+        for (i = 0U; i < plane; ++i, px += NN_CHANNELS) {
+            d0[i] = edge_quant(px[s0], zp, lo, hi);
+            d1[i] = edge_quant(px[1], zp, lo, hi);
+            d2[i] = edge_quant(px[s2], zp, lo, hi);
+        }
+    } else {
+        uint8_t *d = dst;
 
-                if (q < lo) {
-                    q = lo;
-                } else if (q > hi) {
-                    q = hi;
-                }
-                dst[di] = (uint8_t)q;
-            }
+        for (i = 0U; i < plane; ++i, px += NN_CHANNELS, d += NN_CHANNELS) {
+            d[0] = edge_quant(px[s0], zp, lo, hi);
+            d[1] = edge_quant(px[1], zp, lo, hi);
+            d[2] = edge_quant(px[s2], zp, lo, hi);
         }
     }
     /* The NPU reads the tensor from memory. */
-    tiku_stm32n6_dcache_clean(dst, edge_nn.in_bytes);
+    tiku_stm32n6_dcache_clean(dst, in_bytes);
 }
 
 /* Min, max and a checksum of one output tensor (8-bit types: signed/unsigned

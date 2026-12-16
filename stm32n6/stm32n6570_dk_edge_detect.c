@@ -2,8 +2,9 @@
  * display (no inference yet).
  *
  * IMX335 (CSI-2) -> ISP demosaic -> two pipes captured together as snapshots:
- *   Pipe1: centre 1536x1536 crop, 8x downsize, 192x192 RGB888 -> nn_in (the
- *          future Neural-ART input);
+ *   Pipe1: centre 1536x1536 crop, downsized to the model's square input side
+ *          (192..320, read from the model; 8x at 192), RGB888 -> nn_in (the
+ *          Neural-ART input);
  *   Pipe2: centre 1944x1944 crop, 3.04x downsize, 640x640 RGB565 -> a display
  *          buffer, shown on LTDC layer 1 as a 640x480 window of the frame.
  * A kernel timer fires every EDGE_PERIOD_S seconds; each tick starts one capture
@@ -397,18 +398,19 @@ static int edge_arm(void) {
  * scene under the same light. Call after the frame was invalidated. */
 static unsigned long edge_focus_metric(void) {
     unsigned long long acc = 0ULL;
+    const uint32_t n = edge_nn_size();
     uint32_t y, x;
 
-    for (y = 0U; y + 1U < NN_H; ++y) {
-        for (x = 0U; x + 1U < NN_W; ++x) {
-            const uint8_t *p = edge_nn_frame() + (y * NN_W + x) * NN_CHANNELS + 1U;
+    for (y = 0U; y + 1U < n; ++y) {
+        for (x = 0U; x + 1U < n; ++x) {
+            const uint8_t *p = edge_nn_frame() + (y * n + x) * NN_CHANNELS + 1U;
             int dx = (int)p[NN_CHANNELS] - (int)p[0];
-            int dy = (int)p[NN_W * NN_CHANNELS] - (int)p[0];
+            int dy = (int)p[n * NN_CHANNELS] - (int)p[0];
 
             acc += (unsigned long long)(dx * dx + dy * dy);
         }
     }
-    return (unsigned long)(acc / ((NN_H - 1U) * (NN_W - 1U)));
+    return (unsigned long)(acc / ((n - 1U) * (n - 1U)));
 }
 #endif
 
@@ -436,14 +438,15 @@ static void edge_hex_dump(const char *tag, const uint8_t *p, size_t n) {
 static void edge_dump_raw(unsigned cycle) {
     unsigned o;
 
-    TIKU_PRINTF("DUMP_BEGIN cycle=%u\n", cycle);
+    TIKU_PRINTF("DUMP_BEGIN cycle=%u size=%u\n", cycle,
+                (unsigned)edge_nn_size());
     for (o = 0U; o < edge_nn_info()->out_count; ++o) {
         char tag[4] = { 'O', (char)('0' + o), '\0', '\0' };
         edge_hex_dump(tag, edge_nn_info()->out_buf[o], edge_nn_info()->out_bytes[o]);
     }
-    /* Raw Pipe1 RGB888 capture (R,G,B per pixel, 192x192) the NPU input was
-     * converted from. */
-    edge_hex_dump("I", edge_nn_frame(), NN_BYTES);
+    /* Raw Pipe1 RGB888 capture (R,G,B per pixel, model side squared) the NPU
+     * input was converted from. */
+    edge_hex_dump("I", edge_nn_frame(), edge_nn_frame_bytes());
     /* The detections the device computed from these bytes: class, score in
      * 1/65536, box in 1/16 model pixel. */
     for (o = 0U; o < (unsigned)edge_post_result.count; ++o) {
@@ -518,10 +521,29 @@ TIKU_PROCESS_THREAD(edge_post_process, ev, data) {
     TIKU_PROCESS_END();
 }
 
-/* Model pixel (0..192) to the 640x640 display: Pipe1 sees the centre 1536
- * sensor pixels and Pipe2 the centre 1944, so u maps to 67.2 + 2.634 * u. */
-static int edge_to640(float u) {
-    return (int)(67.2f + 2.634f * u + 0.5f);
+/* Model pixel (0..size) to the 640x640 display, from the two crops: Pipe1's
+ * NN_CROP_SIZE square starts (NN_CROP_X - DISP_CROP_X, NN_CROP_Y - DISP_CROP_Y)
+ * sensor pixels inside Pipe2's DISP_CROP_SIZE one, which is downsized to DISP_W.
+ * At 192: 67.16 + 2.634 * u on both axes (the crops are both centred). */
+#define EDGE_DISP_PER_SENSOR ((float)DISP_W / (float)DISP_CROP_SIZE)
+#define EDGE_DISP_OFF_X     ((float)(NN_CROP_X - DISP_CROP_X) * \
+                             EDGE_DISP_PER_SENSOR)
+#define EDGE_DISP_OFF_Y     ((float)(NN_CROP_Y - DISP_CROP_Y) * \
+                             EDGE_DISP_PER_SENSOR)
+
+static int edge_to640(float u, float off) {
+    const float scale = (float)NN_CROP_SIZE * EDGE_DISP_PER_SENSOR /
+                        (float)edge_nn_size();
+
+    return (int)(off + scale * u + 0.5f);
+}
+
+static int edge_to640x(float u) {
+    return edge_to640(u, EDGE_DISP_OFF_X);
+}
+
+static int edge_to640y(float u) {
+    return edge_to640(u, EDGE_DISP_OFF_Y);
 }
 
 /* M6 box overlay. Boxes are drawn into the back display buffer before the
@@ -976,9 +998,9 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             for (i = 0; i < edge_post_result.count; ++i) {
                 const edge_det_t *d = &edge_post_result.det[i];
 
-                (void)edge_draw_box(edge_disp_buf[back], edge_to640(d->x1),
-                                    edge_to640(d->y1), edge_to640(d->x2),
-                                    edge_to640(d->y2),
+                (void)edge_draw_box(edge_disp_buf[back], edge_to640x(d->x1),
+                                    edge_to640y(d->y1), edge_to640x(d->x2),
+                                    edge_to640y(d->y2),
                                     edge_palette[d->cls % EDGE_PALETTE_N]);
             }
 #endif
@@ -1040,14 +1062,14 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                 const edge_det_t *d = &edge_post_result.det[i];
 
                 TIKU_PRINTF("edge:   det %d %s(%u) score_pct=%d col=%s "
-                            "box192=[%d,%d,%d,%d] box640=[%d,%d,%d,%d]\n", i,
+                            "boxnn=[%d,%d,%d,%d] box640=[%d,%d,%d,%d]\n", i,
                             edge_pp_label(d->cls), (unsigned)d->cls,
                             (int)(d->score * 100.0f + 0.5f),
                             edge_palette_name[d->cls % EDGE_PALETTE_N],
                             (int)(d->x1 + 0.5f), (int)(d->y1 + 0.5f),
                             (int)(d->x2 + 0.5f), (int)(d->y2 + 0.5f),
-                            edge_to640(d->x1), edge_to640(d->y1),
-                            edge_to640(d->x2), edge_to640(d->y2));
+                            edge_to640x(d->x1), edge_to640y(d->y1),
+                            edge_to640x(d->x2), edge_to640y(d->y2));
             }
             for (o = 0U; o < edge_nn_info()->out_count; ++o) {
                 int mn;

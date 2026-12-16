@@ -381,7 +381,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
 
     TIKU_PRINTF("bench: ready build=%s %s nn=%u runs=%u period_ms=%u "
                 "keep_stream=%u pipe2=0\n", __DATE__, __TIME__,
-                (unsigned)NN_W, (unsigned)EDGE_BENCH_RUNS,
+                (unsigned)edge_nn_size(), (unsigned)EDGE_BENCH_RUNS,
                 (unsigned)EDGE_BENCH_PERIOD_MS,
                 (unsigned)EDGE_BENCH_KEEP_STREAMING);
     TIKU_PRINTF("edge: cpu cycles per ms=%lu\n",

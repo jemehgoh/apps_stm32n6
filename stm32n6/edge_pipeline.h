@@ -27,22 +27,33 @@
 #define SENSOR_WIDTH        2592U
 #define SENSOR_HEIGHT       1944U
 
-/* Pipe1: model input. 1536 is the largest centre crop whose downsize to 192
- * stays within the pipe's 8x limit. */
+/* Pipe1: model input. The centre 1536x1536 crop is downsized to the model's
+ * square input side, read from the model at run time (edge_npu_setup). The
+ * crop is the same at every size, so the field of view is too. 1536 -> 192 is
+ * the pipe's 8x downsize limit, so 192 is the smallest supported side. */
 #define NN_CROP_SIZE        1536U
 #define NN_CROP_X           ((SENSOR_WIDTH - NN_CROP_SIZE) / 2U)
 #define NN_CROP_Y           ((SENSOR_HEIGHT - NN_CROP_SIZE) / 2U)
-#define NN_W                192U
-#define NN_H                192U
-#define NN_PITCH            (NN_W * 3U) /* RGB888 */
-#define NN_BYTES            (NN_PITCH * NN_H)
-#define NN_RATIO            ((8192U * (NN_CROP_SIZE - 1U) + NN_W - 1U) / NN_W)
-#define NN_DIV              ((1024U * NN_W + NN_CROP_SIZE - 1U) / NN_CROP_SIZE)
 #define NN_CHANNELS         3U
+#define NN_MIN_SIZE         192U
 
-/* COCO model output: one row per grid cell (24x24 + 12x12 + 6x6), 85 channels
- * per row (tx, ty, tw, th, obj, 80 classes). */
-#define EDGE_OUT_ROWS       756U
+/* Largest model side the build supports: sizes the Pipe1 frame buffer in
+ * AXISRAM1 (size * size * 3 bytes, 307,200 at 320). */
+#ifndef EDGE_NN_MAX_SIZE
+#define EDGE_NN_MAX_SIZE    320U
+#endif
+_Static_assert(EDGE_NN_MAX_SIZE % 32U == 0U &&
+               EDGE_NN_MAX_SIZE >= NN_MIN_SIZE &&
+               EDGE_NN_MAX_SIZE <= NN_CROP_SIZE,
+               "EDGE_NN_MAX_SIZE must be a multiple of 32 in 192..1536");
+
+/* Pipe1 downsize of the crop to a side of s pixels (s >= NN_MIN_SIZE):
+ * ratio = ceil(8192 * (src - 1) / dst), divider = ceil(1024 * dst / src). */
+#define EDGE_NN_RATIO(s)    ((8192U * (NN_CROP_SIZE - 1U) + (s) - 1U) / (s))
+#define EDGE_NN_DIV(s)      ((1024U * (s) + NN_CROP_SIZE - 1U) / NN_CROP_SIZE)
+
+/* COCO model output: one row per grid cell (EDGE_PP_ROWS_FOR(size) rows), 85
+ * channels per row (tx, ty, tw, th, obj, 80 classes). */
 #define EDGE_OUT_COLS       85U
 
 #define EDGE_MAX_DETS       EDGE_PP_MAX_OUT
@@ -85,8 +96,9 @@ typedef struct {
 int edge_sensor_init(void);
 
 /** Configure the receiver, the ISP and Pipe1 (plus whatever the hooks add),
- *  enable the input and start the sensor. 0, -1 (DCMIPP setup) or -2 (sensor
- *  start). */
+ *  enable the input and start the sensor. Pipe1's output size comes from the
+ *  model, so edge_npu_setup() must have succeeded first. 0, -1 (DCMIPP setup,
+ *  or no model set up) or -2 (sensor start). */
 int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks);
 
 /** Stop the sensor if it is streaming. */
@@ -111,6 +123,7 @@ int edge_dcmipp_event(tiku_event_data_t data, uint32_t *csi_errors, int *code);
 
 /** What edge_npu_setup() learnt about the model. */
 typedef struct {
+    uint16_t size;                      /* square input side, 0 before setup */
     uint8_t in_type;
     int32_t in_zero_point;
     uint8_t in_nchw;
@@ -123,6 +136,8 @@ typedef struct {
 } edge_nn_t;
 
 /** Initialise the NPU, install the model and check its input and output.
+ *  The input must be square, 3 channels, a side that is a multiple of 32 in
+ *  NN_MIN_SIZE..EDGE_NN_MAX_SIZE; the output [1, EDGE_PP_ROWS_FOR(side), 85].
  *  0, or a negative step code (-20 .. -26). */
 int edge_npu_setup(void);
 
@@ -135,7 +150,14 @@ int edge_npu_run(void);
 
 const edge_nn_t *edge_nn_info(void);
 edge_pp_input_t *edge_pp_input(void);
+/** The Pipe1 RGB888 frame: edge_nn_size()^2 pixels, row pitch size * 3. */
 const uint8_t *edge_nn_frame(void);
+
+/** The model's square input side (0 before edge_npu_setup succeeded). */
+uint32_t edge_nn_size(void);
+
+/** Bytes of the Pipe1 frame at the model's size. */
+size_t edge_nn_frame_bytes(void);
 
 /** Convert Pipe1's RGB888 frame into the model's input tensor. */
 void edge_prepare_input(void);
