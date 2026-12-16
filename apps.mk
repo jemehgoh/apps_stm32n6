@@ -9,6 +9,7 @@ ifneq ($(TIKU_TESTS_ENABLE),1)
 ifeq ($(TIKU_BOARD_DEFINE),$(BOARD_DEFINE_stm32n6570_dk))
 ifneq ($(TIKU_STM32N6_DK_EDGE_DETECT_ENABLE),1)
 ifneq ($(TIKU_STM32N6_DK_HARNESS_ENABLE),1)
+ifneq ($(TIKU_STM32N6_DK_EDGE_BENCH_ENABLE),1)
 # TIKU_STM32N6_DK_CAMERA_PREVIEW_DISABLE=1 builds without the preview app
 # (e.g. when only flashing a model).
 ifneq ($(TIKU_STM32N6_DK_CAMERA_PREVIEW_DISABLE),1)
@@ -19,14 +20,28 @@ endif
 endif
 endif
 endif
+endif
 
 # STM32N6570-DK edge detection app (IMX335 -> DCMIPP -> LTDC, stage M3: timed
 # capture and display). Select BOARD=stm32n6570_dk TIKU_STM32N6_DK_EDGE_DETECT_ENABLE=1.
 ifeq ($(TIKU_BOARD_DEFINE),$(BOARD_DEFINE_stm32n6570_dk))
 ifeq ($(TIKU_STM32N6_DK_EDGE_DETECT_ENABLE),1)
 APPL_SRCS += apps/stm32n6/stm32n6570_dk_edge_detect.c apps/stm32n6/edge_postprocess.c
+APPL_SRCS += apps/stm32n6/edge_pipeline.c
 APPL_SRCS += drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c
 APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_EDGE_DETECT=1
+endif
+endif
+
+# STM32N6570-DK pipeline bench (edge_bench_plan.md): the edge pipeline without
+# the display, with stage markers for an external logic analyser.  Select
+# BOARD=stm32n6570_dk TIKU_STM32N6_DK_EDGE_BENCH_ENABLE=1.
+ifeq ($(TIKU_BOARD_DEFINE),$(BOARD_DEFINE_stm32n6570_dk))
+ifeq ($(TIKU_STM32N6_DK_EDGE_BENCH_ENABLE),1)
+APPL_SRCS += apps/stm32n6/stm32n6570_dk_edge_bench.c apps/stm32n6/edge_postprocess.c
+APPL_SRCS += apps/stm32n6/edge_pipeline.c
+APPL_SRCS += drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c
+APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_EDGE_BENCH=1
 endif
 endif
 

@@ -2,8 +2,9 @@
  * display (no inference yet).
  *
  * IMX335 (CSI-2) -> ISP demosaic -> two pipes captured together as snapshots:
- *   Pipe1: centre 1536x1536 crop, 8x downsize, 192x192 RGB888 -> nn_in (the
- *          future Neural-ART input);
+ *   Pipe1: centre 1536x1536 crop, downsized to the model's square input side
+ *          (192..320, read from the model; 8x at 192), RGB888 -> nn_in (the
+ *          Neural-ART input);
  *   Pipe2: centre 1944x1944 crop, 3.04x downsize, 640x640 RGB565 -> a display
  *          buffer, shown on LTDC layer 1 as a 640x480 window of the frame.
  * A kernel timer fires every EDGE_PERIOD_S seconds; each tick starts one capture
@@ -63,6 +64,7 @@
 #include <arch/stm32n6/tiku_npu_arch.h>
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
 #include "edge_postprocess.h"
+#include "edge_pipeline.h"
 
 #if !(TIKU_HAS_NPU + 0)
 #error "The edge detection app needs TIKU_NPU_ENABLE=1"
@@ -77,10 +79,6 @@
 #ifndef EDGE_PERIOD_S
 #define EDGE_PERIOD_S       2U
 #endif
-
-/* IMX335 profile is 2592x1944. */
-#define SENSOR_WIDTH        2592U
-#define SENSOR_HEIGHT       1944U
 
 /* Pipe2: display stream. */
 #define DISP_CROP_SIZE      1944U
@@ -97,18 +95,6 @@
 #define DISP_DIV            ((1024U * DISP_W + DISP_CROP_SIZE - 1U) / \
                              DISP_CROP_SIZE)
 
-/* Pipe1: model input. 1536 is the largest centre crop whose downsize to 192
- * stays within the pipe's 8x limit. */
-#define NN_CROP_SIZE        1536U
-#define NN_CROP_X           ((SENSOR_WIDTH - NN_CROP_SIZE) / 2U)
-#define NN_CROP_Y           ((SENSOR_HEIGHT - NN_CROP_SIZE) / 2U)
-#define NN_W                192U
-#define NN_H                192U
-#define NN_PITCH            (NN_W * 3U) /* RGB888 */
-#define NN_BYTES            (NN_PITCH * NN_H)
-#define NN_RATIO            ((8192U * (NN_CROP_SIZE - 1U) + NN_W - 1U) / NN_W)
-#define NN_DIV              ((1024U * NN_W + NN_CROP_SIZE - 1U) / NN_CROP_SIZE)
-
 /* LTDC: RK050HR18 panel, 800x480, 4/4/4 porches, active-low syncs, inverted
  * pixel clock, 25 MHz typical (ST BSP stm32n6570_discovery_lcd.c, rk050hr18.h).
  * The layer shows a 640x480 window of the 640x640 frame: centred horizontally
@@ -123,70 +109,7 @@
 #define SETTLE_TICKS        TIKU_CLOCK_SECOND
 #define CYCLE_TIMEOUT_TICKS TIKU_CLOCK_SECOND
 #define NPU_TIMEOUT_TICKS   ((3U * TIKU_CLOCK_SECOND) / 2U)
-/* Channel order of the model input. Pipe1 writes the three bytes of a pixel in
- * one fixed order; set to 1 if the model expects the opposite one. */
-#ifndef EDGE_NN_SWAP_RB
-#define EDGE_NN_SWAP_RB     0
-#endif
-#define NN_CHANNELS         3U
-
-/* ISP black level and white balance (shared ISP: both pipes, so the NN input
- * and the panel). Without them the frames are green (channel means R 38,
- * G 64, B 44) on a ~12 pedestal, and person scores drop. Fixed gains, no
- * auto white balance; in 1/128 (Q7), < 4.0.
- *
- * EDGE_WB_R/G/B are the gains for the R, G, B bytes of the NN input (the
- * order the model is fed and the dumps show). The ISP's own red gain lands in
- * the NN's B byte and its blue gain in the NN's R byte (measured 2026-12-06:
- * raising P1EXCR1 red made the dumped frame bluer), so the macros are written
- * crosswise below. The Pipe1 frame is in the order the model wants (step 5:
- * RGB beats swapped), so only the gain fields are swapped, not the data.
- * Values: a white wall in two dumps, unclipped pixels, pedestal removed
- * (NN-R x2.23 / x2.49, NN-B x1.68 / x1.63; the mean of the two is used).
- *
- * Register encoding (P1EXCRx): gain = MULT / 128 * 2^SHF, as ST's ISP
- * middleware uses it; P1BLCCR: 8-bit black value per channel + enable. */
-#ifndef EDGE_ISP_WB
-#define EDGE_ISP_WB         1
-#endif
-#ifndef EDGE_ISP_BLACK
-#define EDGE_ISP_BLACK      12U
-#endif
-#ifndef EDGE_WB_R_Q7
-#define EDGE_WB_R_Q7        302U    /* x2.36 */
-#endif
-#ifndef EDGE_WB_G_Q7
-#define EDGE_WB_G_Q7        128U    /* x1.00 */
-#endif
-#ifndef EDGE_WB_B_Q7
-#define EDGE_WB_B_Q7        212U    /* x1.66 */
-#endif
-#define EDGE_EXCR_SHF(g)    ((g) > 510U ? 2U : ((g) > 255U ? 1U : 0U))
-#define EDGE_EXCR_MULT(g)   ((((g) + (1U << EDGE_EXCR_SHF(g)) / 2U) >> \
-                              EDGE_EXCR_SHF(g)) > 255U ? 255U : \
-                             (((g) + (1U << EDGE_EXCR_SHF(g)) / 2U) >> \
-                              EDGE_EXCR_SHF(g)))
-#define EDGE_EXCR_FIELD(g, shf_pos, mult_pos) \
-    ((EDGE_EXCR_SHF(g) << (shf_pos)) | (EDGE_EXCR_MULT(g) << (mult_pos)))
-_Static_assert(EDGE_WB_R_Q7 < 1020U && EDGE_WB_G_Q7 < 1020U &&
-               EDGE_WB_B_Q7 < 1020U, "white-balance gains must be < 4.0");
-_Static_assert(EDGE_ISP_BLACK <= 255U, "black level is 8 bits");
-/* COCO model output: one row per grid cell (24x24 + 12x12 + 6x6), 85 channels
- * per row (tx, ty, tw, th, obj, 80 classes). */
-#define EDGE_OUT_ROWS       756U
-#define EDGE_OUT_COLS       85U
 #define TICKS_TO_MS(t)      (((unsigned long)(t) * 1000UL) / TIKU_CLOCK_SECOND)
-
-/* Corrected single-bit ECC errors are harmless; the other CSI errors are
- * counted and reported. */
-#define CSI_FRAME_IT0       (STM32N6_CSI_IT_SOF0 | STM32N6_CSI_IT_EOF0)
-#define CSI_ERROR_IT0       (STM32N6_CSI_IT_SYNCERR | STM32N6_CSI_IT_WDERR | \
-                             STM32N6_CSI_IT_SPKTERR | STM32N6_CSI_IT_IDERR | \
-                             STM32N6_CSI_IT_ECCERR | STM32N6_CSI_IT_CRCERR | \
-                             STM32N6_CSI_IT_CCFIFOF)
-#define CSI_BENIGN_IT0      STM32N6_CSI_IT_CECCERR
-#define CSI_LANE_IT1        STM32N6_CSI_IER1_ALL
-#define CSI_ALL_IT0         (CSI_FRAME_IT0 | CSI_ERROR_IT0 | CSI_BENIGN_IT0)
 
 /* Display buffers A and B: addresses in the PSRAM frame slot, not statics (the
  * slot is outside the linker's view, like the XSPI2 NOR window). The window is
@@ -209,11 +132,6 @@ static uint16_t *const edge_disp_buf[2] = {
 };
 static uint8_t edge_front;              /* on screen; the back is edge_front ^ 1 */
 
-/* AXISRAM1, outside the NPU's reserved AXI SRAM window (see the linker script):
- * the Pipe1 frame the CPU converts into the NN input. */
-static uint8_t edge_nn_in[NN_BYTES]
-    __attribute__((section(".axisram1"), aligned(64)));
-
 typedef enum {
     EDGE_STATE_IDLE = 0,
     EDGE_STATE_CAPTURING,
@@ -225,21 +143,8 @@ typedef enum {
 #define EDGE_EV_INFER_DONE  ((tiku_event_t)(TIKU_EVENT_USER + 0x10U))
 #define EDGE_EV_POST_DONE   ((tiku_event_t)(TIKU_EVENT_USER + 0x11U))
 
-#define EDGE_MAX_DETS       EDGE_PP_MAX_OUT
 /* Detections printed per cycle. */
 #define EDGE_LOG_DETS       8
-/* 0.50, above the decoder's 0.40 default: at 0.40 the M6 runs drew one-off
- * boxes on empty areas (a 0.48 "chair" on nothing) and low-confidence
- * near-class guesses (bins as "cup" at 0.42-0.53). */
-#ifndef EDGE_SCORE_THR
-#define EDGE_SCORE_THR      0.50f
-#endif
-#ifndef EDGE_NMS_IOU
-#define EDGE_NMS_IOU        EDGE_PP_IOU_THR
-#endif
-
-#define GOT_NN              0x1U
-#define GOT_DISP            0x2U
 
 static tiku_ltdc_handle_t edge_ltdc;
 static struct tiku_timer edge_timer;
@@ -247,7 +152,6 @@ static struct tiku_timer edge_cycle_timer;
 static volatile tiku_ltdc_error_flags_t edge_ltdc_errors;
 static volatile uint32_t edge_fuif;     /* LTDC FIFO underruns */
 static volatile uint32_t edge_terr;     /* LTDC transfer errors */
-static uint8_t edge_sensor_streaming;
 static uint8_t edge_display_enabled;
 
 TIKU_PROCESS(edge_main_process, "N657 edge detect");
@@ -261,10 +165,6 @@ static struct {
     edge_det_t det[EDGE_MAX_DETS];
     uint32_t cycles;                    /* DWT cycles spent in edge_pp_run */
 } edge_post_result;
-
-/* Decoder input, filled once in edge_npu_setup(): the model-owned output
- * buffer with its quantisation. Posted with EDGE_EV_INFER_DONE. */
-static edge_pp_input_t edge_pp_in;
 
 static void edge_ltdc_error(tiku_ltdc_handle_t *handle,
                             tiku_ltdc_error_flags_t errors) {
@@ -313,17 +213,9 @@ static void edge_outputs_off(void) {
 /* Stop the sensor and the capture hardware. The LTDC and the panel are left
  * alone: the last frame stays up. */
 static void edge_capture_stop(void) {
-    if (edge_sensor_streaming != 0U) {
-        (void)tiku_stm32n6570_imx335_stop();
-        edge_sensor_streaming = 0U;
-    }
-    (void)tiku_dcmipp_arch_disable_input();
-    (void)tiku_dcmipp_arch_pipe_disable(PIPE1);
-    (void)tiku_dcmipp_arch_pipe_disable(PIPE2);
-    (void)tiku_dcmipp_arch_csi_interrupt_disable(CSI_ALL_IT0, CSI_LANE_IT1);
-    TIKU_BOARD_CAMERA_RESET_ASSERT();
-    TIKU_BOARD_CAMERA_DISABLE();
-    tiku_i2c_close();
+    edge_sensor_stop();
+    edge_dcmipp_stop(1);
+    edge_camera_power_off();
 }
 
 /* Error path: everything off, then blink the status LED. The LTDC layer stops
@@ -338,33 +230,6 @@ static void edge_fail_safe(void) {
     tiku_timer_stop(&edge_cycle_timer);
     tiku_common_led2_init();
     tiku_timer_set_event(&edge_timer, TIKU_CLOCK_SECOND / 2U);
-}
-
-/* Power the module and program the sensor, leaving it in standby. */
-static int edge_sensor_init(void) {
-    const tiku_i2c_config_t i2c = {
-        .speed = TIKU_I2C_SPEED_STANDARD,
-    };
-
-    /* PC8 (camera reset) and the I2C pads sit in the VDDIO4 pad bank, which
-     * reads 0 and drives nothing until its supply is declared valid. */
-    TIKU_REG32(STM32N6_PWR_SVMCR1) |= STM32N6_PWR_SVMCR1_VDDIO4SV;
-    tiku_cpu_stm32n6_delay_ms(1U);
-
-    /* ST's BSP_CAMERA_HwReset edge order: PC8 low, PD2 low, PC8 high, PD2
-     * high, 100 ms apart. PC8 must rise before PD2. */
-    TIKU_BOARD_CAMERA_INIT();
-    tiku_cpu_stm32n6_delay_ms(100U);
-    TIKU_BOARD_CAMERA_RESET_RELEASE();      /* PC8 high */
-    tiku_cpu_stm32n6_delay_ms(100U);
-    TIKU_BOARD_CAMERA_ENABLE();             /* PD2 high */
-    tiku_cpu_stm32n6_delay_ms(100U);
-
-    if (tiku_i2c_init(&i2c) != TIKU_I2C_OK ||
-        tiku_stm32n6570_imx335_init() != TIKU_IMX335_OK) {
-        return -1;
-    }
-    return 0;
 }
 
 /* DK RGB, sync, and pixel-clock pins; AF14 selects LTDC. This is the AF14 set
@@ -450,46 +315,20 @@ static int edge_ltdc_start(void) {
     return 0;
 }
 
-/* Configure the receiver, the ISP and both pipes, then start the sensor. The
- * snapshots are armed once per cycle (see edge_arm). */
-static int edge_dcmipp_start(void) {
-    const tiku_dcmipp_csi_config_t csi = {
-        .lane_count = TIKU_DCMIPP_CSI_TWO_DATA_LANES,
-        .lane_mapping = TIKU_DCMIPP_CSI_LANES_PHYSICAL,
-        .phy_bitrate = TIKU_DCMIPP_CSI_PHY_BT_1600,
-        .data_type = TIKU_DCMIPP_CSI_DT_RAW10,
-        .virtual_channel = 0U,
-    };
-    const tiku_dcmipp_pipe_config_t pipe1 = {
-        .DataTypeMode = 0U,
-        .DataTypeIDA = 0x2BU,
-        .DataTypeIDB = 0x2BU,
-        .frame_rate = 0U,
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB888,
-    };
+/* Pipe2 (display stream) steps of the DCMIPP setup. edge_dcmipp_start() calls
+ * them at the same points in the register write order as when it was one
+ * function here. */
+static int edge_pipe2_pre_isp(void) {
+    return (tiku_dcmipp_arch_set_pipe_diff(DCMIPP_PIPEDIFF_COUPLED) !=
+                TIKU_DCMIPP_OK ||
+            tiku_dcmipp_arch_axi_plug_configure_pipe2() != TIKU_DCMIPP_OK)
+               ? -1 : 0;
+}
+
+static int edge_pipe2_configure(void) {
     const tiku_dcmipp_pipe_config_t pipe2 = {
         .frame_rate = 0U,
         .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
-    };
-    const tiku_dcmipp_isp_config_t isp = {
-#if EDGE_ISP_WB
-        .black_level = (EDGE_ISP_BLACK << 24) | (EDGE_ISP_BLACK << 16) |
-                       (EDGE_ISP_BLACK << 8) | 1U,
-        /* Crosswise: ISP red field = NN blue, ISP blue field = NN red. */
-        .exposure1 = EDGE_EXCR_FIELD(EDGE_WB_B_Q7, 28, 20) | 1U,
-        .exposure2 = EDGE_EXCR_FIELD(EDGE_WB_G_Q7, 28, 20) |
-                     EDGE_EXCR_FIELD(EDGE_WB_R_Q7, 12, 4),
-#endif
-        .demosaic = 1U, /* RGGB, linear interpolation. */
-    };
-    const tiku_dcmipp_postproc_config_t pipe1_post = {
-        .crop_start = NN_CROP_X | (NN_CROP_Y << 16),
-        .crop_size = NN_CROP_SIZE | (NN_CROP_SIZE << 16),
-        .downsize_control = NN_DIV | (NN_DIV << 16),
-        .downsize_ratio = NN_RATIO | (NN_RATIO << 16),
-        .downsize_destination_size = NN_W | (NN_H << 16),
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB888,
-        .pitch = {NN_PITCH, 0U, 0U},
     };
     const tiku_dcmipp_postproc_config_t pipe2_post = {
         .crop_start = DISP_CROP_X | (DISP_CROP_Y << 16),
@@ -501,52 +340,34 @@ static int edge_dcmipp_start(void) {
         .pitch = {DISP_PITCH, 0U, 0U},
     };
 
-    if (tiku_dcmipp_arch_enable() != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_config_csi(&csi) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_csi_interrupt_enable(CSI_ALL_IT0, CSI_LANE_IT1) !=
-            TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_set_pipe_diff(DCMIPP_PIPEDIFF_COUPLED) !=
-            TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_axi_plug_configure_pipe2() != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_isp_setup(&isp) != TIKU_DCMIPP_OK ||
-        /* Pipe1 is also the ISP's front end for the coupled Pipe2. */
-        tiku_dcmipp_arch_pipe_configure(PIPE1, &pipe1) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_postprocessing_configure(PIPE1, &pipe1_post) !=
-            TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_pipe_enable(PIPE1) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_postprocessing_configure(PIPE2, &pipe2_post) !=
-            TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_pipe_configure(PIPE2, &pipe2) != TIKU_DCMIPP_OK ||
-        /* After pipe_configure, which rewrites the crop registers from its
-         * config (zero): this call also sets the crop enable bit. */
-        tiku_dcmipp_arch_pipe_crop_rect(PIPE2, DISP_CROP_X, DISP_CROP_Y,
-                                        DISP_CROP_SIZE, DISP_CROP_SIZE) !=
-            TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_isp_enable() != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_postprocessing_enable(PIPE1) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_postprocessing_enable(PIPE2) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_pipe_enable(PIPE2) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_pipe_interrupt_enable(
-            PIPE1, STM32N6_DCMIPP_IT_PIPE1_FRAME |
-                       STM32N6_DCMIPP_IT_PIPE1_OVR |
-                       STM32N6_DCMIPP_IT_AXI_TRANSFER_ERR) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_pipe_interrupt_enable(
-            PIPE2, STM32N6_DCMIPP_IT_PIPE2_FRAME |
-                       STM32N6_DCMIPP_IT_PIPE2_OVR) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_enable_input() != TIKU_DCMIPP_OK) {
-        return -1;
-    }
-    /* Read back: what the ISP actually runs with. */
-    TIKU_PRINTF("edge: isp blc=0x%08lx excr1=0x%08lx excr2=0x%08lx\n",
-                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1BLCCR),
-                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR1),
-                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR2));
-    if (tiku_stm32n6570_imx335_start() != TIKU_IMX335_OK) {
-        return -2;
-    }
-    edge_sensor_streaming = 1U;
-    return 0;
+    return (tiku_dcmipp_arch_postprocessing_configure(PIPE2, &pipe2_post) !=
+                TIKU_DCMIPP_OK ||
+            tiku_dcmipp_arch_pipe_configure(PIPE2, &pipe2) != TIKU_DCMIPP_OK ||
+            /* After pipe_configure, which rewrites the crop registers from its
+             * config (zero): this call also sets the crop enable bit. */
+            tiku_dcmipp_arch_pipe_crop_rect(PIPE2, DISP_CROP_X, DISP_CROP_Y,
+                                            DISP_CROP_SIZE, DISP_CROP_SIZE) !=
+                TIKU_DCMIPP_OK) ? -1 : 0;
 }
+
+static int edge_pipe2_enable(void) {
+    return (tiku_dcmipp_arch_postprocessing_enable(PIPE2) != TIKU_DCMIPP_OK ||
+            tiku_dcmipp_arch_pipe_enable(PIPE2) != TIKU_DCMIPP_OK) ? -1 : 0;
+}
+
+static int edge_pipe2_irq(void) {
+    return tiku_dcmipp_arch_pipe_interrupt_enable(
+               PIPE2, STM32N6_DCMIPP_IT_PIPE2_FRAME |
+                          STM32N6_DCMIPP_IT_PIPE2_OVR) != TIKU_DCMIPP_OK
+               ? -1 : 0;
+}
+
+static const edge_pipe2_hooks_t edge_pipe2_hooks = {
+    .pre_isp = edge_pipe2_pre_isp,
+    .configure = edge_pipe2_configure,
+    .enable = edge_pipe2_enable,
+    .irq = edge_pipe2_irq,
+};
 
 /* Arm both snapshots back to back: nothing between the two calls, so both
  * requests latch before the next frame start (verified by the dual-pipe test:
@@ -554,10 +375,6 @@ static int edge_dcmipp_start(void) {
  * the one on screen is never a capture target. */
 static int edge_arm(void) {
     uint16_t *const back = edge_disp_buf[edge_front ^ 1U];
-    const tiku_dcmipp_plane_address_t out1 = {
-        .plane = {(uintptr_t)edge_nn_in, 0U, 0U},
-        .count = 1U,
-    };
     const tiku_dcmipp_plane_address_t out2 = {
         .plane = {(uintptr_t)back, 0U, 0U},
         .count = 1U,
@@ -566,222 +383,14 @@ static int edge_arm(void) {
     int rc2;
 
     /* Drop any stale cache lines so they cannot be evicted over the frames the
-     * DCMIPP writes. */
-    tiku_stm32n6_dcache_invalidate(edge_nn_in, sizeof(edge_nn_in));
+     * DCMIPP writes (edge_arm_nn() does the same for the Pipe1 frame). */
     tiku_stm32n6_dcache_invalidate(back, DISP_BYTES);
-    rc1 = tiku_dcmipp_arch_pipe_start_capture(PIPE1, &out1, 0U,
-                                              DCMIPP_CAPTURE_SNAPSHOT);
+    rc1 = edge_arm_nn();
     rc2 = tiku_dcmipp_arch_pipe_start_capture(PIPE2, &out2, 0U,
                                               DCMIPP_CAPTURE_SNAPSHOT);
-    return (rc1 == TIKU_DCMIPP_OK && rc2 == TIKU_DCMIPP_OK) ? 0 : -1;
+    return (rc1 == 0 && rc2 == TIKU_DCMIPP_OK) ? 0 : -1;
 }
 
-/* Account for one DCMIPP event. Returns the GOT_* bit of a pipe that completed
- * a frame, -1 on a fatal bus or overrun error (code to *code), else 0. Lane
- * control and corrected-ECC errors are counted but never fatal. */
-static int edge_dcmipp_event(tiku_event_data_t data, uint32_t *csi_errors,
-                             int *code) {
-    tiku_dcmipp_event_t event;
-
-    if (tiku_dcmipp_arch_event_from_data(data, &event) != TIKU_DCMIPP_OK) {
-        return 0;
-    }
-    if (event.type == DCMIPP_EVENT_FRAME_COMPLETE) {
-        if (event.pipe == PIPE1) {
-            return (int)GOT_NN;
-        }
-        if (event.pipe == PIPE2) {
-            return (int)GOT_DISP;
-        }
-    } else if (event.type == DCMIPP_EVENT_ERROR) {
-        if (event.error == DCMIPP_ERROR_AXI_TRANSFER ||
-            event.error == DCMIPP_ERROR_PIPE_OVERRUN) {
-            *code = (int)event.error;
-            return -1;
-        }
-        ++*csi_errors;
-    }
-    return 0;
-}
-
-/* ------------------------------------------------------------------------- */
-/* Neural-ART model                                                           */
-/* ------------------------------------------------------------------------- */
-
-TIKU_NPU_MODEL(edge_model);
-
-static tiku_npu_model_io_t edge_io;
-static const void *edge_run_in[TIKU_NPU_MODEL_MAX_IO];
-static void *edge_run_out[TIKU_NPU_MODEL_MAX_IO];
-
-static struct {
-    uint8_t in_type;
-    int32_t in_zero_point;
-    uint8_t in_nchw;
-    uint8_t *in_buf;
-    size_t in_bytes;
-    uint16_t out_count;
-    uint8_t out_type[TIKU_NPU_MODEL_MAX_IO];
-    const uint8_t *out_buf[TIKU_NPU_MODEL_MAX_IO];
-    size_t out_bytes[TIKU_NPU_MODEL_MAX_IO];
-} edge_nn;
-
-static uint32_t edge_cycles(void) {
-    return tiku_cycles_now();
-}
-
-/* Tenths of a millisecond, at the kernel's measured cycle rate. */
-static unsigned long edge_cycles_to_ms10(uint32_t cycles) {
-    uint32_t hz = tiku_cycles_hz();
-
-    return hz != 0U ? (unsigned long)(((unsigned long long)cycles * 10000ULL) /
-                                      hz)
-                    : 0UL;
-}
-
-static size_t edge_elem_size(uint8_t type) {
-    switch (type) {
-    case TIKU_NPU_TENSOR_INT8:
-    case TIKU_NPU_TENSOR_UINT8:
-        return 1U;
-    case TIKU_NPU_TENSOR_INT16:
-        return 2U;
-    default:
-        return 4U;
-    }
-}
-
-static size_t edge_tensor_bytes(const tiku_npu_tensor_t *t) {
-    size_t n = edge_elem_size(t->type);
-    uint8_t i;
-
-    for (i = 0U; i < t->rank && i < TIKU_NPU_MODEL_MAX_RANK; ++i) {
-        n *= t->shape[i];
-    }
-    return n;
-}
-
-static void edge_print_tensor(const char *kind, unsigned index,
-                              const tiku_npu_tensor_t *t) {
-    TIKU_PRINTF("edge: %s%u type=%u rank=%u shape=[%u,%u,%u,%u] bytes=%u "
-                "zp=%d scale_u=%d\n", kind, index, (unsigned)t->type,
-                (unsigned)t->rank,
-                (unsigned)t->shape[0], (unsigned)t->shape[1],
-                (unsigned)t->shape[2], (unsigned)t->shape[3],
-                (unsigned)edge_tensor_bytes(t), (int)t->zero_point,
-                (int)(t->scale * 1000000.0f));
-}
-
-/* Initialise the NPU, install the model and check it takes a 192x192x3 uint8 or
- * int8 image. Returns 0, or a negative step code. The model I/O is printed
- * either way so a mismatch can be seen. */
-static int edge_npu_setup(void) {
-    unsigned i;
-    int rc = tiku_npu_init();
-
-    if (rc != TIKU_NPU_INIT_OK && rc != TIKU_NPU_INIT_ALREADY) {
-        TIKU_PRINTF("edge: npu init rc=%d\n", rc);
-        return -20;
-    }
-    rc = tiku_npu_model_bind(&edge_model, "/data/npu/network_rel.bin");
-    if (rc != TIKU_NPU_OK) {
-        TIKU_PRINTF("edge: model bind rc=%d\n", rc);
-        return -21;
-    }
-    rc = tiku_npu_model_load(&edge_model);
-    if (rc != TIKU_NPU_OK) {
-        TIKU_PRINTF("edge: model load rc=%d\n", rc);
-        return -22;
-    }
-    rc = tiku_npu_model_io(&edge_model, &edge_io);
-    if (rc != TIKU_NPU_OK) {
-        TIKU_PRINTF("edge: model io rc=%d\n", rc);
-        return -23;
-    }
-    for (i = 0U; i < edge_io.input_count; ++i) {
-        edge_print_tensor("in", i, &edge_io.inputs[i]);
-    }
-    for (i = 0U; i < edge_io.output_count; ++i) {
-        edge_print_tensor("out", i, &edge_io.outputs[i]);
-    }
-
-    if (edge_io.input_count != 1U || edge_io.inputs[0].rank != 4U ||
-        (edge_io.inputs[0].type != TIKU_NPU_TENSOR_INT8 &&
-         edge_io.inputs[0].type != TIKU_NPU_TENSOR_UINT8)) {
-        TIKU_PRINTF("edge: unsupported model input\n");
-        return -24;
-    }
-    {
-        const tiku_npu_tensor_t *t = &edge_io.inputs[0];
-
-        if (t->shape[0] == 1U && t->shape[1] == NN_H && t->shape[2] == NN_W &&
-            t->shape[3] == NN_CHANNELS) {
-            edge_nn.in_nchw = 0U;
-        } else if (t->shape[0] == 1U && t->shape[1] == NN_CHANNELS &&
-                   t->shape[2] == NN_H && t->shape[3] == NN_W) {
-            edge_nn.in_nchw = 1U;
-        } else {
-            TIKU_PRINTF("edge: model input is not 192x192x3\n");
-            return -24;
-        }
-        /* edge_prepare_input() computes q = pixel + zero_point, which holds
-         * only for an input scale of 1 (normalisation folded into the model). */
-        if (t->scale < 0.999f || t->scale > 1.001f) {
-            TIKU_PRINTF("edge: model input scale is not 1\n");
-            return -24;
-        }
-        edge_nn.in_type = t->type;
-        edge_nn.in_zero_point = t->zero_point;
-        edge_nn.in_bytes = edge_tensor_bytes(t);
-    }
-    {
-        const tiku_npu_tensor_t *t = &edge_io.outputs[0];
-
-        if (edge_io.output_count != 1U || t->type != TIKU_NPU_TENSOR_INT8 ||
-            t->rank != 3U || t->shape[0] != 1U ||
-            t->shape[1] != EDGE_OUT_ROWS || t->shape[2] != EDGE_OUT_COLS) {
-            TIKU_PRINTF("edge: model output is not one int8 [1,%u,%u]\n",
-                        (unsigned)EDGE_OUT_ROWS, (unsigned)EDGE_OUT_COLS);
-            return -26;
-        }
-    }
-    edge_nn.in_buf = tiku_npu_model_io_buffer(&edge_model, 0, 0U);
-    if (edge_nn.in_buf == NULL) {
-        TIKU_PRINTF("edge: model input buffer unavailable\n");
-        return -25;
-    }
-    edge_nn.out_count = edge_io.output_count;
-    for (i = 0U; i < edge_io.output_count && i < TIKU_NPU_MODEL_MAX_IO; ++i) {
-        edge_nn.out_type[i] = edge_io.outputs[i].type;
-        edge_nn.out_bytes[i] = edge_tensor_bytes(&edge_io.outputs[i]);
-        edge_nn.out_buf[i] = tiku_npu_model_io_buffer(&edge_model, 1,
-                                                      (uint16_t)i);
-        if (edge_nn.out_buf[i] == NULL) {
-            TIKU_PRINTF("edge: model output %u buffer unavailable\n", i);
-            return -25;
-        }
-    }
-    if (!(edge_io.outputs[0].scale > 0.0f)) {
-        TIKU_PRINTF("edge: model output has no scale\n");
-        return -26;
-    }
-    edge_pp_in.data = (const int8_t *)edge_nn.out_buf[0];
-    edge_pp_in.scale = edge_io.outputs[0].scale;
-    edge_pp_in.zero_point = edge_io.outputs[0].zero_point;
-    edge_pp_in.input_size = (int)NN_W;
-    TIKU_PRINTF("edge: decode score_thr_pct=%d iou_pct=%d max_out=%d\n",
-                (int)(EDGE_SCORE_THR * 100.0f + 0.5f),
-                (int)(EDGE_NMS_IOU * 100.0f + 0.5f), (int)EDGE_MAX_DETS);
-    TIKU_PRINTF("edge: model ready, input %s %s, %s order, buffer owned by "
-                "the model\n", edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ?
-                "int8" : "uint8", edge_nn.in_nchw ? "NCHW" : "NHWC",
-                EDGE_NN_SWAP_RB ? "BGR" : "RGB");
-    return 0;
-}
-
-/* Convert Pipe1's RGB888 frame into the model's input tensor: channel order,
- * layout (NHWC or NCHW) and quantisation (q = pixel + zero_point, clamped; the
- * ST models take 0..255 pixels with the scale folded in). */
 #if defined(EDGE_FOCUS_METRIC) && EDGE_FOCUS_METRIC
 /* Focus aid (debug flag): mean squared difference between neighbouring green
  * values of the Pipe1 frame, horizontal plus vertical. Higher is sharper; it
@@ -789,83 +398,21 @@ static int edge_npu_setup(void) {
  * scene under the same light. Call after the frame was invalidated. */
 static unsigned long edge_focus_metric(void) {
     unsigned long long acc = 0ULL;
+    const uint32_t n = edge_nn_size();
     uint32_t y, x;
 
-    for (y = 0U; y + 1U < NN_H; ++y) {
-        for (x = 0U; x + 1U < NN_W; ++x) {
-            const uint8_t *p = edge_nn_in + (y * NN_W + x) * NN_CHANNELS + 1U;
+    for (y = 0U; y + 1U < n; ++y) {
+        for (x = 0U; x + 1U < n; ++x) {
+            const uint8_t *p = edge_nn_frame() + (y * n + x) * NN_CHANNELS + 1U;
             int dx = (int)p[NN_CHANNELS] - (int)p[0];
-            int dy = (int)p[NN_W * NN_CHANNELS] - (int)p[0];
+            int dy = (int)p[n * NN_CHANNELS] - (int)p[0];
 
             acc += (unsigned long long)(dx * dx + dy * dy);
         }
     }
-    return (unsigned long)(acc / ((NN_H - 1U) * (NN_W - 1U)));
+    return (unsigned long)(acc / ((n - 1U) * (n - 1U)));
 }
 #endif
-
-static void edge_prepare_input(void) {
-    const uint8_t *src = edge_nn_in;
-    const int lo = edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ? -128 : 0;
-    const int hi = edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ? 127 : 255;
-    uint8_t *dst = edge_nn.in_buf;
-    uint32_t y;
-    uint32_t x;
-    uint32_t c;
-
-    /* The DCMIPP wrote the frame behind the cache. */
-    tiku_stm32n6_dcache_invalidate(edge_nn_in, sizeof(edge_nn_in));
-    for (y = 0U; y < NN_H; ++y) {
-        for (x = 0U; x < NN_W; ++x) {
-            const uint8_t *px = src + (y * NN_W + x) * NN_CHANNELS;
-
-            for (c = 0U; c < NN_CHANNELS; ++c) {
-                int q = (int)px[EDGE_NN_SWAP_RB ? (NN_CHANNELS - 1U - c) : c] +
-                        (int)edge_nn.in_zero_point;
-                uint32_t di = edge_nn.in_nchw ?
-                    (c * NN_H * NN_W + y * NN_W + x) :
-                    ((y * NN_W + x) * NN_CHANNELS + c);
-
-                if (q < lo) {
-                    q = lo;
-                } else if (q > hi) {
-                    q = hi;
-                }
-                dst[di] = (uint8_t)q;
-            }
-        }
-    }
-    /* The NPU reads the tensor from memory. */
-    tiku_stm32n6_dcache_clean(dst, edge_nn.in_bytes);
-}
-
-/* Min, max and a checksum of one output tensor (8-bit types: signed/unsigned
- * min and max; the checksum covers the raw bytes). */
-static void edge_output_stats(unsigned o, int *mn, int *mx, uint32_t *crc) {
-    const uint8_t *p = edge_nn.out_buf[o];
-    size_t n = edge_nn.out_bytes[o];
-    const int is_signed = edge_nn.out_type[o] == TIKU_NPU_TENSOR_INT8;
-    uint32_t h = 2166136261UL;
-    int lo = 255;
-    int hi = -128;
-    size_t i;
-
-    tiku_stm32n6_dcache_invalidate(p, n);
-    for (i = 0U; i < n; ++i) {
-        int v = is_signed ? (int)(int8_t)p[i] : (int)p[i];
-
-        if (v < lo) {
-            lo = v;
-        }
-        if (v > hi) {
-            hi = v;
-        }
-        h = (h ^ p[i]) * 16777619UL;
-    }
-    *mn = lo;
-    *mx = hi;
-    *crc = h;
-}
 
 /* Green (0..255) min, max and mean over a 40x40 grid of a display buffer, so
  * the UART log shows whether the picture is live and changing. The CPU reads
@@ -891,14 +438,15 @@ static void edge_hex_dump(const char *tag, const uint8_t *p, size_t n) {
 static void edge_dump_raw(unsigned cycle) {
     unsigned o;
 
-    TIKU_PRINTF("DUMP_BEGIN cycle=%u\n", cycle);
-    for (o = 0U; o < edge_nn.out_count; ++o) {
+    TIKU_PRINTF("DUMP_BEGIN cycle=%u size=%u\n", cycle,
+                (unsigned)edge_nn_size());
+    for (o = 0U; o < edge_nn_info()->out_count; ++o) {
         char tag[4] = { 'O', (char)('0' + o), '\0', '\0' };
-        edge_hex_dump(tag, edge_nn.out_buf[o], edge_nn.out_bytes[o]);
+        edge_hex_dump(tag, edge_nn_info()->out_buf[o], edge_nn_info()->out_bytes[o]);
     }
-    /* Raw Pipe1 RGB888 capture (R,G,B per pixel, 192x192) the NPU input was
-     * converted from. */
-    edge_hex_dump("I", edge_nn_in, NN_BYTES);
+    /* Raw Pipe1 RGB888 capture (R,G,B per pixel, model side squared) the NPU
+     * input was converted from. */
+    edge_hex_dump("I", edge_nn_frame(), edge_nn_frame_bytes());
     /* The detections the device computed from these bytes: class, score in
      * 1/65536, box in 1/16 model pixel. */
     for (o = 0U; o < (unsigned)edge_post_result.count; ++o) {
@@ -910,8 +458,8 @@ static void edge_dump_raw(unsigned cycle) {
                     (long)(d->x2 * 16.0f + 0.5f), (long)(d->y2 * 16.0f + 0.5f));
     }
     TIKU_PRINTF("DUMP_QUANT scale_n=%ld zp=%d\n",
-                (long)(edge_pp_in.scale * 1e9f + 0.5f),
-                (int)edge_pp_in.zero_point);
+                (long)(edge_pp_input()->scale * 1e9f + 0.5f),
+                (int)edge_pp_input()->zero_point);
     TIKU_PRINTF("DUMP_END cycle=%u\n", cycle);
 }
 #endif
@@ -949,7 +497,7 @@ static void edge_sample_green(const uint16_t *buffer, unsigned *min,
 /* Second process: postprocessing. Cooperative, so it runs to completion
  * before edge_main gets the CPU back. DCMIPP and timer events are broadcast to
  * every process, so anything but its own event is ignored.
- * The event data is &edge_pp_in; edge_main invalidated the output tensor
+ * The event data is &edge_pp_in (edge_pp_input()); edge_main invalidated the output tensor
  * before posting. If the reply cannot be posted, edge_main's cycle timer
  * reports a post timeout. */
 TIKU_PROCESS_THREAD(edge_post_process, ev, data) {
@@ -973,10 +521,29 @@ TIKU_PROCESS_THREAD(edge_post_process, ev, data) {
     TIKU_PROCESS_END();
 }
 
-/* Model pixel (0..192) to the 640x640 display: Pipe1 sees the centre 1536
- * sensor pixels and Pipe2 the centre 1944, so u maps to 67.2 + 2.634 * u. */
-static int edge_to640(float u) {
-    return (int)(67.2f + 2.634f * u + 0.5f);
+/* Model pixel (0..size) to the 640x640 display, from the two crops: Pipe1's
+ * NN_CROP_SIZE square starts (NN_CROP_X - DISP_CROP_X, NN_CROP_Y - DISP_CROP_Y)
+ * sensor pixels inside Pipe2's DISP_CROP_SIZE one, which is downsized to DISP_W.
+ * At 192: 67.16 + 2.634 * u on both axes (the crops are both centred). */
+#define EDGE_DISP_PER_SENSOR ((float)DISP_W / (float)DISP_CROP_SIZE)
+#define EDGE_DISP_OFF_X     ((float)(NN_CROP_X - DISP_CROP_X) * \
+                             EDGE_DISP_PER_SENSOR)
+#define EDGE_DISP_OFF_Y     ((float)(NN_CROP_Y - DISP_CROP_Y) * \
+                             EDGE_DISP_PER_SENSOR)
+
+static int edge_to640(float u, float off) {
+    const float scale = (float)NN_CROP_SIZE * EDGE_DISP_PER_SENSOR /
+                        (float)edge_nn_size();
+
+    return (int)(off + scale * u + 0.5f);
+}
+
+static int edge_to640x(float u) {
+    return edge_to640(u, EDGE_DISP_OFF_X);
+}
+
+static int edge_to640y(float u) {
+    return edge_to640(u, EDGE_DISP_OFF_Y);
 }
 
 /* M6 box overlay. Boxes are drawn into the back display buffer before the
@@ -1237,7 +804,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     } else if (edge_sensor_init() != 0) {
         error = -2;
     } else {
-        error = edge_dcmipp_start();
+        error = edge_dcmipp_start(&edge_pipe2_hooks);
         if (error != 0) {
             error = error == -2 ? -4 : -3;
         }
@@ -1370,7 +937,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                                 edge_focus_metric(), (unsigned)tick);
 #endif
                     cyc_npu = edge_cycles();
-                    rc = tiku_npu_run(&edge_model, edge_run_in, edge_run_out);
+                    rc = edge_npu_run();
                     if (rc != TIKU_NPU_OK) {
                         TIKU_PRINTF("edge: npu run rc=%d at tick %u\n", rc,
                                     (unsigned)tick);
@@ -1384,8 +951,8 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             }
         } else if (ev == TIKU_EVENT_NPU_DONE &&
                    state == EDGE_STATE_INFERRING &&
-                   tiku_event_npu_model(ev, data) == &edge_model) {
-            int model_err = tiku_npu_model_last_error(&edge_model);
+                   tiku_event_npu_model(ev, data) == edge_pipeline_model()) {
+            int model_err = tiku_npu_model_last_error(edge_pipeline_model());
 
             npu_x10 = edge_cycles_to_ms10(edge_cycles() - cyc_npu);
             tiku_timer_stop(&edge_cycle_timer);
@@ -1402,12 +969,12 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     npu_max_x10 = npu_x10;
                 }
                 /* The NPU wrote the output tensor behind the cache. */
-                tiku_stm32n6_dcache_invalidate(edge_nn.out_buf[0],
-                                               edge_nn.out_bytes[0]);
+                tiku_stm32n6_dcache_invalidate(edge_nn_info()->out_buf[0],
+                                               edge_nn_info()->out_bytes[0]);
                 state = EDGE_STATE_POSTPROCESSING;
                 tiku_timer_set_event(&edge_cycle_timer, CYCLE_TIMEOUT_TICKS);
                 if (!tiku_process_post(&edge_post_process, EDGE_EV_INFER_DONE,
-                                       &edge_pp_in)) {
+                                       edge_pp_input())) {
                     TIKU_PRINTF("edge: infer-done event dropped\n");
                     error = -15;
                 }
@@ -1431,9 +998,9 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             for (i = 0; i < edge_post_result.count; ++i) {
                 const edge_det_t *d = &edge_post_result.det[i];
 
-                (void)edge_draw_box(edge_disp_buf[back], edge_to640(d->x1),
-                                    edge_to640(d->y1), edge_to640(d->x2),
-                                    edge_to640(d->y2),
+                (void)edge_draw_box(edge_disp_buf[back], edge_to640x(d->x1),
+                                    edge_to640y(d->y1), edge_to640x(d->x2),
+                                    edge_to640y(d->y2),
                                     edge_palette[d->cls % EDGE_PALETTE_N]);
             }
 #endif
@@ -1495,16 +1062,16 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                 const edge_det_t *d = &edge_post_result.det[i];
 
                 TIKU_PRINTF("edge:   det %d %s(%u) score_pct=%d col=%s "
-                            "box192=[%d,%d,%d,%d] box640=[%d,%d,%d,%d]\n", i,
+                            "boxnn=[%d,%d,%d,%d] box640=[%d,%d,%d,%d]\n", i,
                             edge_pp_label(d->cls), (unsigned)d->cls,
                             (int)(d->score * 100.0f + 0.5f),
                             edge_palette_name[d->cls % EDGE_PALETTE_N],
                             (int)(d->x1 + 0.5f), (int)(d->y1 + 0.5f),
                             (int)(d->x2 + 0.5f), (int)(d->y2 + 0.5f),
-                            edge_to640(d->x1), edge_to640(d->y1),
-                            edge_to640(d->x2), edge_to640(d->y2));
+                            edge_to640x(d->x1), edge_to640y(d->y1),
+                            edge_to640x(d->x2), edge_to640y(d->y2));
             }
-            for (o = 0U; o < edge_nn.out_count; ++o) {
+            for (o = 0U; o < edge_nn_info()->out_count; ++o) {
                 int mn;
                 int mx;
                 uint32_t crc;
@@ -1547,7 +1114,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     tiku_timer_stop(&edge_cycle_timer);
     edge_capture_stop();
     {
-        int unload_rc = tiku_npu_model_unload(&edge_model);
+        int unload_rc = tiku_npu_model_unload(edge_pipeline_model());
         int shutdown_rc = tiku_npu_shutdown();
 
         TIKU_PRINTF("edge: done cycles=%u npu_runs=%u skipped=%u stray=%u "
