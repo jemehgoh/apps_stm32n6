@@ -1,4 +1,4 @@
-/* harness_proto.h: serial harness wire format, protocol version 2.
+/* harness_proto.h: serial harness wire format, protocol version 4.
  *
  * Little-endian, packed.  This header is the single source of truth for the
  * protocol (harness_protocol.md, Appendix A); the host codec and the .proto
@@ -12,13 +12,15 @@
 #define PROTO_MAGIC        0x4B54u   /* bytes 0x54 0x4B, "TK" */
 #define PROTO_MAGIC_B0     0x54u
 #define PROTO_MAGIC_B1     0x4Bu
-#define PROTO_VERSION      3u   /* 2: planar (CHW) tensor; 3: REGION_NMS times
-                                   the deployed post-processing stage */
+#define PROTO_VERSION      4u   /* 2: planar (CHW) tensor; 3: REGION_NMS times
+                                   the deployed post-processing stage; 4:
+                                   COMP/OFFLOAD regions, discriminator and
+                                   offload CONFIG, offload trailer */
 #define SEQ_UNSOLICITED    0xFFFFu
 #define MAX_CTRL_PAYLOAD   64u
 #define MAX_LOG_TEXT       240u
 #define FMT_INT8_RGB_PLANAR 1u  /* int8, R, G, B planes */
-#define PROF_N_REGIONS     5u
+#define PROF_N_REGIONS     7u
 
 enum { MSG_HELLO_REQ = 0x01, MSG_CONFIG = 0x02, MSG_IMAGE_HDR = 0x03,
        MSG_HELLO = 0x81, MSG_ACK = 0x82, MSG_READY = 0x83, MSG_RESULT = 0x84,
@@ -34,13 +36,30 @@ enum { ST_IDLE = 0, ST_RX_TENSOR = 1, ST_RUN = 2 };
 #define CFG_FLAG_PROFILE     (1u << 0)
 #define CFG_FLAG_FEATURES    (1u << 1)
 #define CFG_FLAG_DISC        (1u << 2)
+#define CFG_FLAG_OFFLOAD_FORCE (1u << 3)  /* offload every image, whatever z is */
 #define RES_STATUS_TRUNC     (1u << 0)
 #define RES_STATUS_DEPLOY_DIFFERS (1u << 1)  /* deployed list isn't the eval list's start */
 #define RES_FLAG_DISC_VALID  (1u << 0)
+#define RES_FLAG_DISC_Z      (1u << 1)  /* the discriminator's decision z = 1 */
+#define RES_FLAG_OFFLOAD     (1u << 2)  /* an offload_t follows the features */
 #define BUILD_FLAG_PROFILING (1u << 0)
 #define BUILD_FLAG_DISC      (1u << 1)
 #define BUILD_FLAG_HARNESS   (1u << 2)
 #define BUILD_FLAG_IRQ_COUNTED (1u << 3)  /* timing_t.irq_npu is counted */
+#define BUILD_FLAG_OFFLOAD   (1u << 4)  /* offload variant: RESULT has offload_t */
+
+/* config_t.off_mode: how the frame is compressed before it is sent. */
+#define OFF_MODE_NONE        0u
+#define OFF_MODE_JPEG        1u         /* reserved: refused until implemented */
+#define OFF_MODE_H264        2u         /* reserved: refused until implemented */
+
+/* offload_t.status bits; 0 = the frame was sent and the peer confirmed it. */
+#define OFF_STATUS_NOT_IMPL  (1u << 0)  /* this build has no offload path yet */
+#define OFF_STATUS_NO_FRAME  (1u << 1)  /* the Pipe2 frame was not complete */
+#define OFF_STATUS_NO_LINK   (1u << 2)  /* Ethernet link down */
+#define OFF_STATUS_NO_PEER   (1u << 3)  /* the laptop's MAC is not known yet */
+#define OFF_STATUS_BAD_REPLY (1u << 4)  /* reply length or CRC wrong */
+#define OFF_STATUS_TIMEOUT   (1u << 5)  /* no reply in time */
 
 #define PACKED __attribute__((packed))
 
@@ -84,6 +103,14 @@ typedef struct PACKED {
     uint16_t max_det;
     uint16_t flags;
     uint32_t rx_timeout_ms;
+    /* v4: discriminator, checked only when CFG_FLAG_DISC is set */
+    float    disc_min;          /* x: r is drawn uniform in [x, y] */
+    float    disc_max;          /* y */
+    float    disc_thr;          /* t: z = (r >= t) */
+    uint32_t disc_seed;         /* PRNG seed; 0 = hardware TRNG */
+    /* v4: offload */
+    uint8_t  off_mode;          /* OFF_MODE_* */
+    uint8_t  reserved[3];       /* 0 */
 } config_t;
 
 typedef struct PACKED {
@@ -135,6 +162,20 @@ typedef struct PACKED {
     uint16_t reserved;
 } det_t;
 
+/* RESULT trailer, after the features, when flags has RES_FLAG_OFFLOAD. */
+typedef struct PACKED {
+    uint8_t  z;                 /* the discriminator's decision */
+    uint8_t  mode;              /* OFF_MODE_* used */
+    uint16_t status;            /* OFF_STATUS_* bits */
+    float    r;                 /* the discriminator's draw */
+    uint32_t bytes_raw;         /* frame size before compression */
+    uint32_t bytes_sent;        /* message size after compression */
+    uint16_t chunks;            /* datagrams per send */
+    uint16_t attempts;          /* sends of the message */
+    uint32_t send_us;           /* first chunk queued to last chunk out */
+    uint32_t wait_us;           /* last chunk out to reply complete */
+} offload_t;
+
 typedef struct PACKED {
     uint16_t code;
     uint8_t  state;
@@ -150,14 +191,16 @@ typedef struct PACKED {
 
 _Static_assert(sizeof(pkt_hdr_t)    == 20, "pkt_hdr_t");
 _Static_assert(sizeof(hello_t)      == 68, "hello_t");
-_Static_assert(sizeof(config_t)     == 20, "config_t");
+_Static_assert(sizeof(config_t)     == 40, "config_t");
 _Static_assert(sizeof(ack_t)        ==  4, "ack_t");
 _Static_assert(sizeof(img_hdr_t)    == 20, "img_hdr_t");
 _Static_assert(sizeof(ready_t)      ==  8, "ready_t");
-_Static_assert(sizeof(timing_t)     == 40, "timing_t");
-_Static_assert(sizeof(result_hdr_t) == 56, "result_hdr_t");
+_Static_assert(sizeof(timing_t)     == 48, "timing_t");
+_Static_assert(sizeof(result_hdr_t) == 64, "result_hdr_t");
 _Static_assert(sizeof(det_t)        == 24, "det_t");
+_Static_assert(sizeof(offload_t)    == 28, "offload_t");
 _Static_assert(sizeof(error_t)      ==  8, "error_t");
 _Static_assert(sizeof(log_hdr_t)    ==  4, "log_hdr_t");
+_Static_assert(sizeof(config_t) <= MAX_CTRL_PAYLOAD, "CONFIG fits a control payload");
 
 #endif /* HARNESS_PROTO_H */

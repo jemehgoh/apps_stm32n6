@@ -21,12 +21,14 @@ enum {
     HS_REGION_NMS  = TIKU_PROF_REGION_APP_FIRST,
     HS_REGION_FEAT,
     HS_REGION_DISC,
-    HS_REGION_CROP
+    HS_REGION_CROP,
+    HS_REGION_COMP,             /* offload variant: frame compression */
+    HS_REGION_OFFLOAD           /* offload variant: send and peer reply */
 };
 
 _Static_assert(HS_REGION_NPU == 0 && HS_REGION_NMS == 1,
                "timing_t.cyc[0] is REGION_NPU and cyc[1] REGION_NMS");
-_Static_assert(HS_REGION_CROP + 1 == PROF_N_REGIONS,
+_Static_assert(HS_REGION_OFFLOAD + 1 == PROF_N_REGIONS,
                "one timing_t.cyc[] slot per harness region");
 _Static_assert(PROF_N_REGIONS <= TIKU_PROF_MAX_REGIONS,
                "the kernel profiler has a slot for every harness region");

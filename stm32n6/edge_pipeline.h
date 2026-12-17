@@ -7,10 +7,14 @@
  * state (model, NN input frame, model I/O) is file-static in edge_pipeline.c;
  * apps reach it through the accessors below.
  *
- * Pipe2 (the display stream) is not part of this file. edge_dcmipp_start()
- * runs the sensor, CSI, ISP and Pipe1 setup and calls the optional
- * edge_pipe2_hooks_t at the points where edge_detect configures its second
- * pipe, so the register write order is the same as before the split.
+ * edge_dcmipp_start() runs the sensor, CSI, ISP and Pipe1 setup and calls the
+ * optional edge_pipe2_hooks_t at the points where edge_detect configures its
+ * second pipe, so the register write order is the same as before the split.
+ * edge_pipe2_640_hooks is that second pipe: the 640x640 RGB565 stream that
+ * edge_detect shows on the panel and the harness's offload variant sends
+ * (harness_offload_plan.md).  edge_dcmipp_start_side() is the silent core the
+ * harness uses: no console output, Pipe1 size and CSI interrupts from the
+ * caller.
  */
 
 #ifndef EDGE_PIPELINE_H_
@@ -52,6 +56,29 @@ _Static_assert(EDGE_NN_MAX_SIZE % 32U == 0U &&
 #define EDGE_NN_RATIO(s)    ((8192U * (NN_CROP_SIZE - 1U) + (s) - 1U) / (s))
 #define EDGE_NN_DIV(s)      ((1024U * (s) + NN_CROP_SIZE - 1U) / NN_CROP_SIZE)
 
+/* Pipe2: centre 1944x1944 crop (the full sensor height), downsized 3.04x to
+ * 640x640 RGB565. */
+#define EDGE_P2_CROP_SIZE   1944U
+#define EDGE_P2_CROP_X      ((SENSOR_WIDTH - EDGE_P2_CROP_SIZE) / 2U)
+#define EDGE_P2_CROP_Y      0U
+#define EDGE_P2_W           640U
+#define EDGE_P2_H           640U
+#define EDGE_P2_PITCH       (EDGE_P2_W * 2U) /* RGB565 */
+#define EDGE_P2_BYTES       (EDGE_P2_PITCH * EDGE_P2_H)
+/* ratio = ceil(8192 * (src - 1) / dst), divider = ceil(1024 * dst / src). */
+#define EDGE_P2_RATIO       ((8192U * (EDGE_P2_CROP_SIZE - 1U) + EDGE_P2_W - 1U) / \
+                             EDGE_P2_W)
+#define EDGE_P2_DIV         ((1024U * EDGE_P2_W + EDGE_P2_CROP_SIZE - 1U) / \
+                             EDGE_P2_CROP_SIZE)
+
+/* CSI interrupts for edge_dcmipp_start_side(). ALL: frame start/end and every
+ * error (the edge apps). ERRORS: errors only, no per-frame interrupts and no
+ * corrected-ECC ones, for a build that times a region while the sensor
+ * streams (the harness counts every interrupt in REGION_NPU). The D-PHY lane
+ * interrupts are on in both. */
+#define EDGE_CSI_IRQ_ALL    0U
+#define EDGE_CSI_IRQ_ERRORS 1U
+
 /* COCO model output: one row per grid cell (EDGE_PP_ROWS_FOR(size) rows), 85
  * channels per row (tx, ty, tw, th, obj, 80 classes). */
 #define EDGE_OUT_COLS       85U
@@ -90,6 +117,10 @@ typedef struct {
     int (*irq)(void);
 } edge_pipe2_hooks_t;
 
+/** The 640x640 RGB565 Pipe2 stream (EDGE_P2_*), coupled to Pipe1. Capture it
+ *  with tiku_dcmipp_arch_pipe_start_capture(PIPE2, ...). */
+extern const edge_pipe2_hooks_t edge_pipe2_640_hooks;
+
 /* ---- sensor and DCMIPP --------------------------------------------------- */
 
 /** Power the module and program the sensor, leaving it in standby. 0 or -1. */
@@ -100,6 +131,14 @@ int edge_sensor_init(void);
  *  model, so edge_npu_setup() must have succeeded first. 0, -1 (DCMIPP setup,
  *  or no model set up) or -2 (sensor start). */
 int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks);
+
+/** The same without console output: Pipe1 at side x side (a multiple of 32
+ *  in NN_MIN_SIZE..EDGE_NN_MAX_SIZE; it also feeds the ISP of a coupled
+ *  Pipe2, and need never be armed), CSI interrupts EDGE_CSI_IRQ_ALL or
+ *  EDGE_CSI_IRQ_ERRORS. 0, -1 (DCMIPP setup or bad side) or -2 (sensor
+ *  start). */
+int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
+                           uint32_t csi_irqs);
 
 /** Stop the sensor if it is streaming. */
 void edge_sensor_stop(void);
