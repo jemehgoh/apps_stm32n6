@@ -80,20 +80,15 @@
 #define EDGE_PERIOD_S       2U
 #endif
 
-/* Pipe2: display stream. */
-#define DISP_CROP_SIZE      1944U
-#define DISP_CROP_X         ((SENSOR_WIDTH - DISP_CROP_SIZE) / 2U)
-#define DISP_CROP_Y         0U
-#define DISP_W              640U
-#define DISP_H              640U
+/* Pipe2: display stream, the shared 640x640 stream (edge_pipeline.h). */
+#define DISP_CROP_SIZE      EDGE_P2_CROP_SIZE
+#define DISP_CROP_X         EDGE_P2_CROP_X
+#define DISP_CROP_Y         EDGE_P2_CROP_Y
+#define DISP_W              EDGE_P2_W
+#define DISP_H              EDGE_P2_H
 #define DISP_PIXELS         (DISP_W * DISP_H)
-#define DISP_PITCH          (DISP_W * 2U) /* RGB565 */
-#define DISP_BYTES          (DISP_PITCH * DISP_H)
-/* ratio = ceil(8192 * (src - 1) / dst), divider = ceil(1024 * dst / src). */
-#define DISP_RATIO          ((8192U * (DISP_CROP_SIZE - 1U) + DISP_W - 1U) / \
-                             DISP_W)
-#define DISP_DIV            ((1024U * DISP_W + DISP_CROP_SIZE - 1U) / \
-                             DISP_CROP_SIZE)
+#define DISP_PITCH          EDGE_P2_PITCH
+#define DISP_BYTES          EDGE_P2_BYTES
 
 /* LTDC: RK050HR18 panel, 800x480, 4/4/4 porches, active-low syncs, inverted
  * pixel clock, 25 MHz typical (ST BSP stm32n6570_discovery_lcd.c, rk050hr18.h).
@@ -314,60 +309,6 @@ static int edge_ltdc_start(void) {
     edge_ltdc_irqs_on();
     return 0;
 }
-
-/* Pipe2 (display stream) steps of the DCMIPP setup. edge_dcmipp_start() calls
- * them at the same points in the register write order as when it was one
- * function here. */
-static int edge_pipe2_pre_isp(void) {
-    return (tiku_dcmipp_arch_set_pipe_diff(DCMIPP_PIPEDIFF_COUPLED) !=
-                TIKU_DCMIPP_OK ||
-            tiku_dcmipp_arch_axi_plug_configure_pipe2() != TIKU_DCMIPP_OK)
-               ? -1 : 0;
-}
-
-static int edge_pipe2_configure(void) {
-    const tiku_dcmipp_pipe_config_t pipe2 = {
-        .frame_rate = 0U,
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
-    };
-    const tiku_dcmipp_postproc_config_t pipe2_post = {
-        .crop_start = DISP_CROP_X | (DISP_CROP_Y << 16),
-        .crop_size = DISP_CROP_SIZE | (DISP_CROP_SIZE << 16),
-        .downsize_control = DISP_DIV | (DISP_DIV << 16),
-        .downsize_ratio = DISP_RATIO | (DISP_RATIO << 16),
-        .downsize_destination_size = DISP_W | (DISP_H << 16),
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
-        .pitch = {DISP_PITCH, 0U, 0U},
-    };
-
-    return (tiku_dcmipp_arch_postprocessing_configure(PIPE2, &pipe2_post) !=
-                TIKU_DCMIPP_OK ||
-            tiku_dcmipp_arch_pipe_configure(PIPE2, &pipe2) != TIKU_DCMIPP_OK ||
-            /* After pipe_configure, which rewrites the crop registers from its
-             * config (zero): this call also sets the crop enable bit. */
-            tiku_dcmipp_arch_pipe_crop_rect(PIPE2, DISP_CROP_X, DISP_CROP_Y,
-                                            DISP_CROP_SIZE, DISP_CROP_SIZE) !=
-                TIKU_DCMIPP_OK) ? -1 : 0;
-}
-
-static int edge_pipe2_enable(void) {
-    return (tiku_dcmipp_arch_postprocessing_enable(PIPE2) != TIKU_DCMIPP_OK ||
-            tiku_dcmipp_arch_pipe_enable(PIPE2) != TIKU_DCMIPP_OK) ? -1 : 0;
-}
-
-static int edge_pipe2_irq(void) {
-    return tiku_dcmipp_arch_pipe_interrupt_enable(
-               PIPE2, STM32N6_DCMIPP_IT_PIPE2_FRAME |
-                          STM32N6_DCMIPP_IT_PIPE2_OVR) != TIKU_DCMIPP_OK
-               ? -1 : 0;
-}
-
-static const edge_pipe2_hooks_t edge_pipe2_hooks = {
-    .pre_isp = edge_pipe2_pre_isp,
-    .configure = edge_pipe2_configure,
-    .enable = edge_pipe2_enable,
-    .irq = edge_pipe2_irq,
-};
 
 /* Arm both snapshots back to back: nothing between the two calls, so both
  * requests latch before the next frame start (verified by the dual-pipe test:
@@ -804,7 +745,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     } else if (edge_sensor_init() != 0) {
         error = -2;
     } else {
-        error = edge_dcmipp_start(&edge_pipe2_hooks);
+        error = edge_dcmipp_start(&edge_pipe2_640_hooks);
         if (error != 0) {
             error = error == -2 ? -4 : -3;
         }

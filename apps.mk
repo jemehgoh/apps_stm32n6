@@ -54,6 +54,25 @@ APPL_SRCS += apps/stm32n6/stm32n6570_dk_harness.c apps/stm32n6/harness_hw.c
 APPL_SRCS += apps/stm32n6/edge_postprocess.c
 APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_HARNESS=1
 APPL_CFLAGS += -DHS_GIT_SHA=\"$(shell git rev-parse HEAD 2>/dev/null)\"
+# Offload variant (harness_offload_plan.md): TIKU_STM32N6_DK_HARNESS_OFFLOAD=1
+# adds the Pipe2 frame, discriminator and UDP offload paths (O1: stubs).
+ifeq ($(TIKU_STM32N6_DK_HARNESS_OFFLOAD),1)
+APPL_SRCS += apps/stm32n6/harness_offload.c apps/stm32n6/edge_pipeline.c
+APPL_SRCS += drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c
+APPL_CFLAGS += -DHS_OFFLOAD=1 -DHS_HAVE_DISC=1
+# The laptop end of the offload (default 169.254.85.18:9000, device port
+# 9100); the N6's own address is IP=.
+hs_comma := ,
+ifdef HS_OFF_PEER_IP
+APPL_CFLAGS += -DHS_OFF_PEER_IP="{$(subst .,$(hs_comma),$(HS_OFF_PEER_IP))}"
+endif
+ifdef HS_OFF_PEER_PORT
+APPL_CFLAGS += -DHS_OFF_PEER_PORT=$(HS_OFF_PEER_PORT)U
+endif
+ifdef HS_OFF_LOCAL_PORT
+APPL_CFLAGS += -DHS_OFF_LOCAL_PORT=$(HS_OFF_LOCAL_PORT)U
+endif
+endif
 endif
 endif
 

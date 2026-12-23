@@ -42,6 +42,9 @@
  *
  * Build: make BOARD=stm32n6570_dk TIKU_STM32N6_DK_HARNESS_ENABLE=1
  *        TIKU_SHELL_ENABLE=0
+ * Add TIKU_STM32N6_DK_HARNESS_OFFLOAD=1 for the offload variant
+ * (harness_offload.c, harness_offload_plan.md): RESULT then carries an
+ * offload_t, and HELLO has BUILD_FLAG_OFFLOAD.
  * USART1 is also the TikuOS console: nothing may print on it once the harness
  * runs, and the shell must not read it. */
 #include "tiku.h"
@@ -64,11 +67,21 @@
 #include <arch/stm32n6/tiku_mem_arch.h>
 #include <arch/stm32n6/tiku_npu_arch.h>
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
+#include <arch/stm32n6/tiku_trng_arch.h>
 
 #include "edge_postprocess.h"
 #include "harness_hw.h"
 #include "harness_proto.h"
 #include "harness_timing.h"
+
+/* Offload variant (harness_offload_plan.md): -DHS_OFFLOAD=1, set by apps.mk
+ * for TIKU_STM32N6_DK_HARNESS_OFFLOAD=1. */
+#ifndef HS_OFFLOAD
+#define HS_OFFLOAD              0
+#endif
+#if HS_OFFLOAD
+#include "harness_offload.h"
+#endif
 
 #if !(TIKU_HAS_NPU + 0)
 #error "The harness needs TIKU_NPU_ENABLE=1"
@@ -91,8 +104,9 @@
 _Static_assert(HS_MAX_DET >= 1 && HS_MAX_DET + 1 <= EDGE_PP_MAX_OUT,
                "HS_MAX_DET + 1 must fit in the decoder's output");
 
-/* Discriminator feature vector.  0 until the feature and discriminator code
- * exists (hs_features, hs_discriminator). */
+/* Discriminator feature vector: 0 until the feature code exists
+ * (hs_features).  HS_HAVE_DISC: the random discriminator (hs_discriminator,
+ * harness_offload_plan.md section 3), set by the offload build. */
 #ifndef HS_N_FEATURES
 #define HS_N_FEATURES           0U
 #endif
@@ -133,6 +147,12 @@ _Static_assert(HS_MAX_DET >= 1 && HS_MAX_DET + 1 <= EDGE_PP_MAX_OUT,
 _Static_assert(HS_DEPLOY_MAX_OUT >= 1, "the deployed stage keeps at least one box");
 #define HS_DEFAULT_RX_TIMEOUT_MS 100U
 
+/* Discriminator CONFIG defaults at boot (protocol v4, section 5.3). */
+#define HS_DEFAULT_DISC_MIN     0.0f
+#define HS_DEFAULT_DISC_MAX     1.0f
+#define HS_DEFAULT_DISC_THR     0.5f
+#define HS_DEFAULT_DISC_SEED    1UL
+
 /* Firmware identity for HELLO: HS_GIT_SHA is the 40-hex-digit commit, passed
  * by apps.mk; HS_MODEL_CRC the CRC-32 of the deployed model blob. */
 #ifndef HS_GIT_SHA
@@ -146,9 +166,14 @@ _Static_assert(HS_DEPLOY_MAX_OUT >= 1, "the deployed stage keeps at least one bo
 #define HS_NPU_TIMEOUT_TICKS    TIKU_CLOCK_SECOND
 
 #define HS_HDR_SIZE             ((uint32_t)sizeof(pkt_hdr_t))
+#if HS_OFFLOAD
+#define HS_OFFLOAD_BYTES        ((uint32_t)sizeof(offload_t))
+#else
+#define HS_OFFLOAD_BYTES        0U
+#endif
 #define HS_RESULT_MAX           ((uint32_t)sizeof(result_hdr_t) + \
                                  (uint32_t)sizeof(det_t) * HS_MAX_DET + \
-                                 4U * HS_N_FEATURES)
+                                 4U * HS_N_FEATURES + HS_OFFLOAD_BYTES)
 #define HS_SMALL_MAX            ((uint32_t)sizeof(log_hdr_t) + MAX_LOG_TEXT)
 #define HS_TX_MAX               (HS_HDR_SIZE + \
                                  (HS_RESULT_MAX > HS_SMALL_MAX ? \
@@ -221,6 +246,14 @@ static edge_det_t hs_deploy[HS_DEPLOY_MAX_OUT];
 static edge_det_t hs_dets[HS_MAX_DET + 1];
 #if HS_N_FEATURES > 0
 static float hs_feat[HS_N_FEATURES];
+#endif
+#if HS_OFFLOAD
+static offload_t hs_off;                        /* the image's offload record */
+#endif
+#if HS_HAVE_DISC
+/* xorshift32 state: the CONFIG's disc_seed, reset at boot and on every
+ * accepted CONFIG (unused with seed 0: the TRNG). */
+static uint32_t hs_disc_state;
 #endif
 
 /*---------------------------------------------------------------------------*/
@@ -549,10 +582,23 @@ static void hs_handle_config(uint16_t seq) {
         hs_send_error(seq, ERR_BAD_CONFIG, 0U);
         return;
     }
+    /* v4 fields.  The discriminator range only matters when it runs; the
+     * compression modes other than none are reserved. */
+    if (((c.flags & CFG_FLAG_DISC) &&
+         (!(c.disc_min < c.disc_max) ||
+          !(c.disc_thr >= c.disc_min && c.disc_thr <= c.disc_max))) ||
+        c.off_mode != OFF_MODE_NONE ||
+        c.reserved[0] != 0U || c.reserved[1] != 0U || c.reserved[2] != 0U) {
+        hs_send_error(seq, ERR_BAD_CONFIG, 1U);
+        return;
+    }
     if (c.rx_timeout_ms == 0U) {
         c.rx_timeout_ms = HS_DEFAULT_RX_TIMEOUT_MS;
     }
     hs.cfg = c;
+#if HS_HAVE_DISC
+    hs_disc_state = c.disc_seed;
+#endif
     hs_hw_uart_set_rto(c.rx_timeout_ms);
     hs_send_ack(seq, MSG_CONFIG);
 #if HS_FAULT_INJECT
@@ -594,6 +640,10 @@ static void hs_handle_image_hdr(uint16_t seq) {
 #if HS_FAULT_INJECT
     hs_hw_inject = HS_INJ_NONE;
     hs.inject = (uint8_t)ih.reserved;
+#endif
+#if HS_OFFLOAD
+    /* The snapshot completes while the tensor arrives, before RUN. */
+    hs_off_arm();
 #endif
     hs_start_tensor_rx(seq);
 }
@@ -726,10 +776,32 @@ static uint16_t hs_features(const edge_det_t *d, int n, float floor) {
     return 0U;
 }
 
-/* Discriminator over hs_feat.  TODO. */
-static int hs_discriminator(float *score) {
-    *score = 0.0f;
+/* The random discriminator (harness_offload_plan.md section 3): r uniform in
+ * [disc_min, disc_max), z = (r >= disc_thr).  u from xorshift32 seeded with
+ * disc_seed, or from the TRNG when the seed is 0.  Returns 0, or -1 if the
+ * TRNG fails (no draw). */
+static int hs_discriminator(float *r, uint8_t *z) {
+#if HS_HAVE_DISC
+    uint32_t u;
+
+    if (hs.cfg.disc_seed != 0U) {
+        u = hs_disc_state;
+        u ^= u << 13;
+        u ^= u >> 17;
+        u ^= u << 5;
+        hs_disc_state = u;
+    } else if (tiku_trng_arch_read_u32(&u) != TIKU_TRNG_OK) {
+        return -1;
+    }
+    *r = hs.cfg.disc_min + (hs.cfg.disc_max - hs.cfg.disc_min) *
+                               ((float)(u >> 8) * 0x1p-24f);
+    *z = (*r >= hs.cfg.disc_thr) ? 1U : 0U;
     return 0;
+#else
+    (void)r;
+    (void)z;
+    return -1;
+#endif
 }
 
 /* Build RESULT in hs_tx_buf; returns the packet length. */
@@ -766,6 +838,12 @@ static uint32_t hs_build_result(int n, uint16_t status, uint16_t n_feat,
 #if HS_N_FEATURES > 0
     memcpy(p, hs_feat, 4U * n_feat);
     p += 4U * n_feat;
+#endif
+#if HS_OFFLOAD
+    if (rflags & RES_FLAG_OFFLOAD) {
+        memcpy(p, &hs_off, sizeof hs_off);
+        p += sizeof hs_off;
+    }
 #endif
     return hs_frame(hs_tx_buf, MSG_RESULT, hs.seq, 0U,
                     (uint32_t)(p - (hs_tx_buf + HS_HDR_SIZE)));
@@ -893,7 +971,8 @@ static void hs_hello_init(void) {
     }
     hs.hello.model_crc = (uint32_t)HS_MODEL_CRC;
     hs.hello.build_flags = BUILD_FLAG_HARNESS |
-                           (HS_HAVE_DISC ? BUILD_FLAG_DISC : 0U);
+                           (HS_HAVE_DISC ? BUILD_FLAG_DISC : 0U) |
+                           (HS_OFFLOAD ? BUILD_FLAG_OFFLOAD : 0U);
 #if (TIKU_PROF_ENABLE + 0)
     hs.hello.build_flags |= BUILD_FLAG_PROFILING;
     if (tiku_cycles_exc_available()) {
@@ -1075,6 +1154,15 @@ static void hs_on_init(void) {
     hs.cfg.max_det = HS_MAX_DET;
     hs.cfg.flags = CFG_FLAG_PROFILE;
     hs.cfg.rx_timeout_ms = HS_DEFAULT_RX_TIMEOUT_MS;
+    hs.cfg.disc_min = HS_DEFAULT_DISC_MIN;
+    hs.cfg.disc_max = HS_DEFAULT_DISC_MAX;
+    hs.cfg.disc_thr = HS_DEFAULT_DISC_THR;
+    hs.cfg.disc_seed = HS_DEFAULT_DISC_SEED;
+    hs.cfg.off_mode = OFF_MODE_NONE;
+#if HS_HAVE_DISC
+    hs_disc_state = hs.cfg.disc_seed;
+    tiku_trng_arch_init();
+#endif
 
     tiku_prof_init();
     rc = hs_model_setup();
@@ -1084,6 +1172,12 @@ static void hs_on_init(void) {
         tiku_stm32n6_dcache_clean_invalidate(hs_in_buf, hs_in_bytes);
     }
     hs_hello_init();
+#if HS_OFFLOAD
+    /* Camera (Pipe1 is sized from the model, so no model, no camera) and
+     * Ethernet, before the boot HELLO: autonegotiation takes seconds, which
+     * the host allows for the boot HELLO but not for a HELLO reply. */
+    hs_off_init(hs.model_ok ? hs.hello.in_width : 0U);
+#endif
 
     fault = hs_hw_uart_init(HS_BAUD);
     if (fault != 0U) {
@@ -1110,6 +1204,13 @@ static void hs_on_init(void) {
                        (unsigned long)hs.dma_fault);
         hs_log(3U, hs_model_diag);
     }
+#if HS_OFFLOAD
+    for (unsigned i = 0U; i < 2U; ++i) {
+        if (hs_off_boot_text(i, hs_model_diag, sizeof hs_model_diag)) {
+            hs_log(hs_off_boot_failed(i) ? 3U : 1U, hs_model_diag);
+        }
+    }
+#endif
 #if HS_CRC_SELFTEST
     hs_st_start();
 #endif
@@ -1471,15 +1572,28 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
     }
     if ((hs.cfg.flags & CFG_FLAG_DISC) && HS_HAVE_DISC) {
         tiku_prof_begin(HS_REGION_DISC);
-        if (hs_discriminator(&disc) == 0) {
-            rflags |= RES_FLAG_DISC_VALID;
+        uint8_t z = 0U;
+
+        if (hs_discriminator(&disc, &z) == 0) {
+            rflags |= RES_FLAG_DISC_VALID | (z ? RES_FLAG_DISC_Z : 0U);
+        } else {
+            disc = 0.0f;
         }
         tiku_prof_end(HS_REGION_DISC);
     }
     if (!(hs.cfg.flags & CFG_FLAG_FEATURES)) {
         n_feat = 0U;
     }
+#if HS_OFFLOAD
+    hs_off_run(&hs.cfg, hs.img.image_id, (rflags & RES_FLAG_DISC_Z) ? 1U : 0U,
+               disc, &hs_off);
+    rflags |= RES_FLAG_OFFLOAD;
+#endif
     tiku_prof_enable(0);
+#if HS_OFFLOAD
+    /* Untimed: the laptop's CRC against the bytes sent. */
+    hs_off_verify(&hs_off);
+#endif
 
     /* Eval stage, untimed: decode and NMS down to the eval floor, the
      * detections RESULT returns; one extra slot detects truncation.  The NPU
@@ -1509,6 +1623,15 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
     hs_enter_idle();
     len = hs_build_result(n, status, n_feat, rflags, disc);
     hs_tx_kick(len);
+#if HS_OFFLOAD && HS_OFF_FRAME_STATS
+    {
+        char msg[MAX_LOG_TEXT];
+
+        if (hs_off_frame_stats(msg, sizeof msg)) {
+            hs_log(1U, msg);
+        }
+    }
+#endif
 }
 
 /* HS_EV_TX_DONE: free the TX buffer; send the pending reply, if any. */
@@ -1586,6 +1709,9 @@ static void hs_on_exit(void) {
     hs_hw_rx_tensor_abort();
     hs_hw_rx_disable();
     hs_hw_uart_release();       /* USART1 back to the console */
+#if HS_OFFLOAD
+    hs_off_exit();
+#endif
     if (hs.model_ok) {
         (void)tiku_npu_model_unload(&hs_model);
     }
@@ -1617,6 +1743,10 @@ TIKU_PROCESS_THREAD(harness_process, ev, data) {
             hs_on_fault((uint32_t)(uintptr_t)data);
         } else if (ev == TIKU_EVENT_TIMER) {
             hs_on_timer(data);
+#if HS_OFFLOAD
+        } else if (ev == TIKU_DCMIPP_EVENT_ID) {
+            hs_off_event(data);
+#endif
         } else if (ev == TIKU_EVENT_EXIT) {
             hs_on_exit();
             break;

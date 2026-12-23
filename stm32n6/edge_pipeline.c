@@ -12,7 +12,8 @@
 #include "tiku.h"
 
 #if defined(TIKU_APP_STM32N6570_DK_EDGE_DETECT) || \
-    defined(TIKU_APP_STM32N6570_DK_EDGE_BENCH)
+    defined(TIKU_APP_STM32N6570_DK_EDGE_BENCH) || \
+    (defined(TIKU_APP_STM32N6570_DK_HARNESS) && defined(HS_OFFLOAD) && HS_OFFLOAD)
 
 #include <string.h>
 
@@ -89,6 +90,11 @@ _Static_assert(EDGE_ISP_BLACK <= 255U, "black level is 8 bits");
 #define CSI_LANE_IT1        STM32N6_CSI_IER1_ALL
 #define CSI_ALL_IT0         (CSI_FRAME_IT0 | CSI_ERROR_IT0 | CSI_BENIGN_IT0)
 
+/* SR0 interrupts for each EDGE_CSI_IRQ_* selection. */
+static uint32_t edge_csi_it0(uint32_t csi_irqs) {
+    return csi_irqs == EDGE_CSI_IRQ_ERRORS ? CSI_ERROR_IT0 : CSI_ALL_IT0;
+}
+
 /* AXISRAM1, outside the NPU's reserved AXI SRAM window (see the linker script):
  * the Pipe1 frame the CPU converts into the NN input. Sized for the largest
  * supported side; the first edge_nn_frame_bytes() are used. */
@@ -163,11 +169,12 @@ static int edge_hook(int (*fn)(void)) {
 /* Configure the receiver, the ISP and Pipe1, then start the sensor. The
  * snapshots are armed once per cycle (see edge_arm_nn). The Pipe2 steps come
  * from the hooks, at the same places in the register write order as the
- * original single function. */
-int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
+ * original single function. Prints nothing: the harness owns the console. */
+int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
+                           uint32_t csi_irqs) {
     static const edge_pipe2_hooks_t none;
     const edge_pipe2_hooks_t *h = hooks != NULL ? hooks : &none;
-    const uint32_t nn = edge_nn_size();
+    const uint32_t nn = side;
     const uint32_t nn_ratio = nn != 0U ? EDGE_NN_RATIO(nn) : 0U;
     const uint32_t nn_div = EDGE_NN_DIV(nn);
     const tiku_dcmipp_csi_config_t csi = {
@@ -205,18 +212,14 @@ int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
         .pitch = {nn * NN_CHANNELS, 0U, 0U},
     };
 
-    /* The Pipe1 size comes from the model: no model, no pipe. */
-    if (nn == 0U) {
-        TIKU_PRINTF("edge: dcmipp start before the model was set up\n");
+    /* The pipe's 8x downsize limit and the frame buffer bound the side. */
+    if (nn < NN_MIN_SIZE || nn > EDGE_NN_MAX_SIZE || (nn % 32U) != 0U) {
         return -1;
     }
-    TIKU_PRINTF("edge: pipe1 crop=%u out=%ux%u ratio=%lu div=%lu pitch=%lu\n",
-                (unsigned)NN_CROP_SIZE, (unsigned)nn, (unsigned)nn,
-                (unsigned long)nn_ratio, (unsigned long)nn_div,
-                (unsigned long)(nn * NN_CHANNELS));
     if (tiku_dcmipp_arch_enable() != TIKU_DCMIPP_OK ||
         tiku_dcmipp_arch_config_csi(&csi) != TIKU_DCMIPP_OK ||
-        tiku_dcmipp_arch_csi_interrupt_enable(CSI_ALL_IT0, CSI_LANE_IT1) !=
+        tiku_dcmipp_arch_csi_interrupt_enable(edge_csi_it0(csi_irqs),
+                                              CSI_LANE_IT1) !=
             TIKU_DCMIPP_OK ||
         edge_hook(h->pre_isp) != 0 ||
         tiku_dcmipp_arch_isp_setup(&isp) != TIKU_DCMIPP_OK ||
@@ -237,17 +240,93 @@ int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
         tiku_dcmipp_arch_enable_input() != TIKU_DCMIPP_OK) {
         return -1;
     }
-    /* Read back: what the ISP actually runs with. */
-    TIKU_PRINTF("edge: isp blc=0x%08lx excr1=0x%08lx excr2=0x%08lx\n",
-                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1BLCCR),
-                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR1),
-                (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR2));
     if (tiku_stm32n6570_imx335_start() != TIKU_IMX335_OK) {
         return -2;
     }
     edge_sensor_streaming = 1U;
     return 0;
 }
+
+/* The edge apps' start: Pipe1 at the model's side, every CSI interrupt, and
+ * the set-up printed on the console. */
+int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
+    const uint32_t nn = edge_nn_size();
+    int rc;
+
+    /* The Pipe1 size comes from the model: no model, no pipe. */
+    if (nn == 0U) {
+        TIKU_PRINTF("edge: dcmipp start before the model was set up\n");
+        return -1;
+    }
+    TIKU_PRINTF("edge: pipe1 crop=%u out=%ux%u ratio=%lu div=%lu pitch=%lu\n",
+                (unsigned)NN_CROP_SIZE, (unsigned)nn, (unsigned)nn,
+                (unsigned long)EDGE_NN_RATIO(nn), (unsigned long)EDGE_NN_DIV(nn),
+                (unsigned long)(nn * NN_CHANNELS));
+    rc = edge_dcmipp_start_side(nn, hooks, EDGE_CSI_IRQ_ALL);
+    if (rc == 0) {
+        /* Read back: what the ISP actually runs with. */
+        TIKU_PRINTF("edge: isp blc=0x%08lx excr1=0x%08lx excr2=0x%08lx\n",
+                    (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1BLCCR),
+                    (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR1),
+                    (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR2));
+    }
+    return rc;
+}
+
+/* Pipe2 (640x640 stream) steps of the DCMIPP setup, moved unchanged from
+ * stm32n6570_dk_edge_detect.c. edge_dcmipp_start_side() calls them at the
+ * same points in the register write order as when it was one function. */
+static int edge_pipe2_pre_isp(void) {
+    return (tiku_dcmipp_arch_set_pipe_diff(DCMIPP_PIPEDIFF_COUPLED) !=
+                TIKU_DCMIPP_OK ||
+            tiku_dcmipp_arch_axi_plug_configure_pipe2() != TIKU_DCMIPP_OK)
+               ? -1 : 0;
+}
+
+static int edge_pipe2_configure(void) {
+    const tiku_dcmipp_pipe_config_t pipe2 = {
+        .frame_rate = 0U,
+        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
+    };
+    const tiku_dcmipp_postproc_config_t pipe2_post = {
+        .crop_start = EDGE_P2_CROP_X | (EDGE_P2_CROP_Y << 16),
+        .crop_size = EDGE_P2_CROP_SIZE | (EDGE_P2_CROP_SIZE << 16),
+        .downsize_control = EDGE_P2_DIV | (EDGE_P2_DIV << 16),
+        .downsize_ratio = EDGE_P2_RATIO | (EDGE_P2_RATIO << 16),
+        .downsize_destination_size = EDGE_P2_W | (EDGE_P2_H << 16),
+        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
+        .pitch = {EDGE_P2_PITCH, 0U, 0U},
+    };
+
+    return (tiku_dcmipp_arch_postprocessing_configure(PIPE2, &pipe2_post) !=
+                TIKU_DCMIPP_OK ||
+            tiku_dcmipp_arch_pipe_configure(PIPE2, &pipe2) != TIKU_DCMIPP_OK ||
+            /* After pipe_configure, which rewrites the crop registers from its
+             * config (zero): this call also sets the crop enable bit. */
+            tiku_dcmipp_arch_pipe_crop_rect(PIPE2, EDGE_P2_CROP_X,
+                                            EDGE_P2_CROP_Y, EDGE_P2_CROP_SIZE,
+                                            EDGE_P2_CROP_SIZE) !=
+                TIKU_DCMIPP_OK) ? -1 : 0;
+}
+
+static int edge_pipe2_enable(void) {
+    return (tiku_dcmipp_arch_postprocessing_enable(PIPE2) != TIKU_DCMIPP_OK ||
+            tiku_dcmipp_arch_pipe_enable(PIPE2) != TIKU_DCMIPP_OK) ? -1 : 0;
+}
+
+static int edge_pipe2_irq(void) {
+    return tiku_dcmipp_arch_pipe_interrupt_enable(
+               PIPE2, STM32N6_DCMIPP_IT_PIPE2_FRAME |
+                          STM32N6_DCMIPP_IT_PIPE2_OVR) != TIKU_DCMIPP_OK
+               ? -1 : 0;
+}
+
+const edge_pipe2_hooks_t edge_pipe2_640_hooks = {
+    .pre_isp = edge_pipe2_pre_isp,
+    .configure = edge_pipe2_configure,
+    .enable = edge_pipe2_enable,
+    .irq = edge_pipe2_irq,
+};
 
 /* Arm the Pipe1 snapshot into the NN input frame. */
 int edge_arm_nn(void) {
