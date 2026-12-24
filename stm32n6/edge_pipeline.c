@@ -215,7 +215,7 @@ int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
 
     /* The pipe's 8x downsize limit and the frame buffer bound the side. */
     if (nn < NN_MIN_SIZE || nn > EDGE_NN_MAX_SIZE || (nn % 32U) != 0U) {
-        return -1;
+        return EDGE_DCMIPP_ERR_SETUP;
     }
     if (tiku_dcmipp_arch_enable() != TIKU_DCMIPP_OK ||
         tiku_dcmipp_arch_config_csi(&csi) != TIKU_DCMIPP_OK ||
@@ -239,10 +239,10 @@ int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
                        STM32N6_DCMIPP_IT_AXI_TRANSFER_ERR) != TIKU_DCMIPP_OK ||
         edge_hook(h->irq) != 0 ||
         tiku_dcmipp_arch_enable_input() != TIKU_DCMIPP_OK) {
-        return -1;
+        return EDGE_DCMIPP_ERR_SETUP;
     }
     if (tiku_stm32n6570_imx335_start() != TIKU_IMX335_OK) {
-        return -2;
+        return EDGE_DCMIPP_ERR_SENSOR_START;
     }
     edge_sensor_streaming = 1U;
     return 0;
@@ -257,7 +257,7 @@ int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
     /* The Pipe1 size comes from the model: no model, no pipe. */
     if (nn == 0U) {
         TIKU_PRINTF("edge: dcmipp start before the model was set up\n");
-        return -1;
+        return EDGE_DCMIPP_ERR_SETUP;
     }
     TIKU_PRINTF("edge: pipe1 crop=%u out=%ux%u ratio=%lu div=%lu pitch=%lu\n",
                 (unsigned)NN_CROP_SIZE, (unsigned)nn, (unsigned)nn,

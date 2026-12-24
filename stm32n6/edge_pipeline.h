@@ -126,17 +126,23 @@ extern const edge_pipe2_hooks_t edge_pipe2_640_hooks;
 /** Power the module and program the sensor, leaving it in standby. 0 or -1. */
 int edge_sensor_init(void);
 
+/** What edge_dcmipp_start() and edge_dcmipp_start_side() return on failure;
+ *  0 is success. */
+enum {
+    EDGE_DCMIPP_ERR_SETUP        = -1,  /* DCMIPP setup, bad side or no model */
+    EDGE_DCMIPP_ERR_SENSOR_START = -2,  /* the sensor did not start */
+};
+
 /** Configure the receiver, the ISP and Pipe1 (plus whatever the hooks add),
  *  enable the input and start the sensor. Pipe1's output size comes from the
- *  model, so edge_npu_setup() must have succeeded first. 0, -1 (DCMIPP setup,
- *  or no model set up) or -2 (sensor start). */
+ *  model, so edge_npu_setup() must have succeeded first. 0 or
+ *  EDGE_DCMIPP_ERR_*. */
 int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks);
 
 /** The same without console output: Pipe1 at side x side (a multiple of 32
  *  in NN_MIN_SIZE..EDGE_NN_MAX_SIZE; it also feeds the ISP of a coupled
  *  Pipe2, and need never be armed), CSI interrupts EDGE_CSI_IRQ_ALL or
- *  EDGE_CSI_IRQ_ERRORS. 0, -1 (DCMIPP setup or bad side) or -2 (sensor
- *  start). */
+ *  EDGE_CSI_IRQ_ERRORS. 0 or EDGE_DCMIPP_ERR_*. */
 int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
                            uint32_t csi_irqs);
 

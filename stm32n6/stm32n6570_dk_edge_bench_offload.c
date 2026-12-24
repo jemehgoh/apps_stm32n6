@@ -102,8 +102,9 @@
 #endif
 
 /* Test hook: in this round number the capture timeout is one tick, shorter than
- * any capture, so the round fails with a cycle timeout (error -6) and the
- * recovery to WAIT can be checked. 0 never forces. */
+ * any capture, so the round fails with a cycle timeout
+ * (BENCH_ERR_CAPTURE_TMO, -6) and the recovery to WAIT can be checked.
+ * 0 never forces. */
 #ifndef EDGE_BENCH_FORCE_TIMEOUT_ROUND
 #define EDGE_BENCH_FORCE_TIMEOUT_ROUND 0U
 #endif
@@ -294,6 +295,27 @@ typedef enum {
     BENCH_ROUND,        /* cycles running */
 } bench_state_t;
 
+/* Boot and round errors, printed as error=<code>. The values are part of the
+ * serial log contract (edge_bench_plan.md): do not renumber. `error` can also
+ * hold edge_npu_setup()'s step codes (-20 .. -26), all fatal. */
+enum {
+    BENCH_OK               = 0,
+    BENCH_ERR_SENSOR_INIT  = -2,
+    BENCH_ERR_DCMIPP_SETUP = -3,
+    BENCH_ERR_SENSOR_START = -4,
+    BENCH_ERR_ARM          = -5,        /* recoverable */
+    BENCH_ERR_CAPTURE_TMO  = -6,        /* recoverable */
+    BENCH_ERR_BUS_OVERRUN  = -7,        /* recoverable */
+    BENCH_ERR_NPU_TMO      = -9,
+    BENCH_ERR_NPU_START    = -10,       /* edge_npu_run() refused */
+    BENCH_ERR_NPU_RUN      = -11,       /* the run finished with an error */
+    BENCH_ERR_POST_TMO     = -12,       /* recoverable */
+    BENCH_ERR_HSPI         = -13,
+    BENCH_ERR_TRIG_IRQ     = -14,
+    BENCH_ERR_POST_EVENT   = -15,       /* infer-done event dropped */
+    BENCH_ERR_TRNG         = -16,       /* recoverable */
+};
+
 /* File scope so the helpers below can reach them; only edge_main_process
  * writes them. */
 static bench_state_t bstate;
@@ -417,13 +439,13 @@ static void bench_round_reset(void) {
  * interrupts are errors only: per-frame events would be broadcast to every
  * process and queue up while the main process blocks (the offload send).
  * The prints are edge_dcmipp_start()'s plus a Pipe2 line.
- * 0, or the step code (-2 sensor, -3 DCMIPP setup, -4 sensor start). */
+ * BENCH_OK, or BENCH_ERR_SENSOR_INIT, _DCMIPP_SETUP or _SENSOR_START. */
 static int bench_camera_up(void) {
     const uint32_t nn = edge_nn_size();
     int rc;
 
     if (edge_sensor_init() != 0) {
-        return -2;
+        return BENCH_ERR_SENSOR_INIT;
     }
     TIKU_PRINTF("edge: pipe1 crop=%u out=%ux%u ratio=%lu div=%lu pitch=%lu\n",
                 (unsigned)NN_CROP_SIZE, (unsigned)nn, (unsigned)nn,
@@ -438,7 +460,8 @@ static int bench_camera_up(void) {
     rc = edge_dcmipp_start_side(nn, &edge_pipe2_640_hooks,
                                 EDGE_CSI_IRQ_ERRORS);
     if (rc != 0) {
-        return rc == -2 ? -4 : -3;
+        return rc == EDGE_DCMIPP_ERR_SENSOR_START ? BENCH_ERR_SENSOR_START
+                                                  : BENCH_ERR_DCMIPP_SETUP;
     }
     /* Read back: what the ISP actually runs with. */
     TIKU_PRINTF("edge: isp blc=0x%08lx excr1=0x%08lx excr2=0x%08lx\n",
@@ -446,7 +469,7 @@ static int bench_camera_up(void) {
                 (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR1),
                 (unsigned long)TIKU_REG32(STM32N6_DCMIPP_P1EXCR2));
     camera_on = 1;
-    return 0;
+    return BENCH_OK;
 }
 
 static void bench_camera_down(void) {
@@ -471,7 +494,8 @@ static void bench_round_teardown(int keep_camera) {
 
 /* Arm both snapshots back to back: nothing between the two calls, so both
  * requests latch before the next frame start and both pipes complete on the
- * same sensor frame (as edge_detect's edge_arm()). 0 or -1. */
+ * same sensor frame (as edge_detect's edge_arm()). BENCH_OK or
+ * BENCH_ERR_ARM. */
 static int bench_arm(void) {
     const tiku_dcmipp_plane_address_t out2 = {
         .plane = {(uintptr_t)bench_p2_frame, 0U, 0U},
@@ -486,16 +510,24 @@ static int bench_arm(void) {
     rc1 = edge_arm_nn();
     rc2 = tiku_dcmipp_arch_pipe_start_capture(PIPE2, &out2, 0U,
                                               DCMIPP_CAPTURE_SNAPSHOT);
-    return (rc1 == 0 && rc2 == TIKU_DCMIPP_OK) ? 0 : -1;
+    return (rc1 == 0 && rc2 == TIKU_DCMIPP_OK) ? BENCH_OK : BENCH_ERR_ARM;
 }
 
 /* Recoverable: the round is lost but the NPU and model are in a known state
- * (-16, a TRNG failure in the discriminator, touches neither).
+ * (BENCH_ERR_TRNG, from the discriminator, touches neither).
  * An NPU timeout or run failure leaves the NPU unknown, and a failed camera
  * start leaves the sensor unknown: those need a reload. */
 static int bench_error_is_fatal(int err) {
-    return !(err == -5 || err == -6 || err == -7 || err == -12 ||
-             err == -16);
+    switch (err) {
+    case BENCH_ERR_ARM:
+    case BENCH_ERR_CAPTURE_TMO:
+    case BENCH_ERR_BUS_OVERRUN:
+    case BENCH_ERR_POST_TMO:
+    case BENCH_ERR_TRNG:
+        return 0;
+    default:
+        return 1;                       /* and edge_npu_setup()'s codes */
+    }
 }
 
 TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
@@ -513,7 +545,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
 
     bstate = BENCH_WAIT;
     state = EDGE_STATE_IDLE;
-    error = 0;
+    error = BENCH_OK;
     round_no = 0U;
     npu_runs = 0U;
     ignored_trig = 0U;
@@ -540,17 +572,17 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     if (!tiku_hspi_ready()) {
         TIKU_PRINTF("bench: hspi not ready, boot_status=%d\n",
                     (int)tiku_hspi_boot_status());
-        error = -13;
+        error = BENCH_ERR_HSPI;
     } else if (tiku_hspi_mmap_enable() != TIKU_HSPI_OK) {
         TIKU_PRINTF("bench: hspi window would not open\n");
-        error = -13;
+        error = BENCH_ERR_HSPI;
     } else if ((error = edge_npu_setup()) != 0) {
         /* error holds the step code */
     } else {
         /* Prove the camera once so a wiring or sensor fault shows at boot. */
         error = bench_camera_up();
     }
-    if (error != 0) {
+    if (error != BENCH_OK) {
         TIKU_PRINTF("bench: fatal error=%d\n", error);
         edge_fail_safe();
         while (1) {
@@ -589,7 +621,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     if (tiku_gpio_irq_arch_enable(TIKU_BOARD_BENCH_TRIG_PORT,
                                   TIKU_BOARD_BENCH_TRIG_PIN,
                                   TIKU_GPIO_EDGE_RISING) != TIKU_GPIO_IRQ_OK) {
-        TIKU_PRINTF("bench: fatal error=-14\n");
+        TIKU_PRINTF("bench: fatal error=%d\n", BENCH_ERR_TRIG_IRQ);
         edge_fail_safe();
         while (1) {
             TIKU_PROCESS_WAIT_EVENT_UNTIL(ev == TIKU_EVENT_TIMER);
@@ -638,7 +670,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     if (!camera_on) {
                         error = bench_camera_up();
                     }
-                    if (error == 0) {
+                    if (error == BENCH_OK) {
                         tiku_timer_set_event(&edge_timer, SETTLE_TICKS);
                     }
                 }
@@ -666,7 +698,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
 
                 if (edge_dcmipp_event(data, &csi_errors, &code) < 0) {
                     TIKU_PRINTF("bench: bus/overrun error %d\n", code);
-                    error = -7;
+                    error = BENCH_ERR_BUS_OVERRUN;
                 }
             }
         } else if (ev == TIKU_EVENT_TIMER) {
@@ -697,10 +729,10 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                 } else {
                     got = 0U;
                     BENCH_MARK_START();                         /* B0 */
-                    if (bench_arm() != 0) {
+                    error = bench_arm();
+                    if (error != BENCH_OK) {
                         TIKU_PRINTF("bench: arm failed at tick %u\n",
                                     (unsigned)tick);
-                        error = -5;
                     } else {
                         state = EDGE_STATE_CAPTURING;
                         tiku_timer_set_event(&edge_cycle_timer,
@@ -712,16 +744,16 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                        state == EDGE_STATE_CAPTURING) {
                 TIKU_PRINTF("bench: cycle timeout at tick %u, got=0x%x\n",
                             (unsigned)tick, (unsigned)got);
-                error = -6;
+                error = BENCH_ERR_CAPTURE_TMO;
             } else if (expired == &edge_cycle_timer &&
                        state == EDGE_STATE_INFERRING) {
                 TIKU_PRINTF("bench: NPU timeout at tick %u\n", (unsigned)tick);
-                error = -9;
+                error = BENCH_ERR_NPU_TMO;
             } else if (expired == &edge_cycle_timer &&
                        state == EDGE_STATE_POSTPROCESSING) {
                 TIKU_PRINTF("bench: post timeout at tick %u\n",
                             (unsigned)tick);
-                error = -12;
+                error = BENCH_ERR_POST_TMO;
             }
         } else if (ev == TIKU_DCMIPP_EVENT_ID) {
             int code = 0;
@@ -729,7 +761,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
 
             if (r < 0) {
                 TIKU_PRINTF("bench: bus/overrun error %d\n", code);
-                error = -7;
+                error = BENCH_ERR_BUS_OVERRUN;
             } else if (r > 0) {
                 if (state != EDGE_STATE_CAPTURING ||
                     (got & (uint32_t)r) != 0U) {
@@ -759,7 +791,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     if (rc != TIKU_NPU_OK) {
                         TIKU_PRINTF("bench: npu run rc=%d at tick %u\n", rc,
                                     (unsigned)tick);
-                        error = -10;
+                        error = BENCH_ERR_NPU_START;
                     } else {
                         state = EDGE_STATE_INFERRING;
                         tiku_timer_set_event(&edge_cycle_timer,
@@ -780,7 +812,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             if (model_err != TIKU_NPU_OK) {
                 TIKU_PRINTF("bench: npu run failed, last_error=%d\n",
                             model_err);
-                error = -11;
+                error = BENCH_ERR_NPU_RUN;
             } else {
                 if (npu_x10 < npu_min_x10) {
                     npu_min_x10 = npu_x10;
@@ -796,7 +828,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                 if (!tiku_process_post(&edge_post_process, EDGE_EV_INFER_DONE,
                                        edge_pp_input())) {
                     TIKU_PRINTF("bench: infer-done event dropped\n");
-                    error = -15;
+                    error = BENCH_ERR_POST_EVENT;
                 }
             }
         } else if (ev == EDGE_EV_POST_DONE &&
@@ -860,7 +892,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             if (disc_rc != 0) {
                 TIKU_PRINTF("bench: trng failed at tick %u\n",
                             (unsigned)tick);
-                error = -16;
+                error = BENCH_ERR_TRNG;
             }
             if (sent) {
                 ++sent_n;
@@ -897,10 +929,10 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             edge_off_idle();
         }
 
-        if (error != 0) {
+        if (error != BENCH_OK) {
             int err = error;
 
-            error = 0;
+            error = BENCH_OK;
             if (bstate != BENCH_WAIT) {
                 TIKU_PRINTF("bench: round=%u failed error=%d\n",
                             (unsigned)round_no, err);
