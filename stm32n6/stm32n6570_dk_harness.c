@@ -69,6 +69,7 @@
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
 #include <arch/stm32n6/tiku_trng_arch.h>
 
+#include "edge_disc.h"
 #include "edge_postprocess.h"
 #include "harness_hw.h"
 #include "harness_proto.h"
@@ -251,9 +252,17 @@ static float hs_feat[HS_N_FEATURES];
 static offload_t hs_off;                        /* the image's offload record */
 #endif
 #if HS_HAVE_DISC
-/* xorshift32 state: the CONFIG's disc_seed, reset at boot and on every
- * accepted CONFIG (unused with seed 0: the TRNG). */
-static uint32_t hs_disc_state;
+/* The discriminator: the CONFIG's disc_* fields, reseeded at boot and on
+ * every accepted CONFIG (hs_disc_load). */
+static edge_disc_t hs_disc;
+
+static void hs_disc_load(const config_t *c) {
+    hs_disc.min = c->disc_min;
+    hs_disc.max = c->disc_max;
+    hs_disc.thr = c->disc_thr;
+    hs_disc.seed = c->disc_seed;
+    edge_disc_reseed(&hs_disc);
+}
 #endif
 
 /*---------------------------------------------------------------------------*/
@@ -597,7 +606,7 @@ static void hs_handle_config(uint16_t seq) {
     }
     hs.cfg = c;
 #if HS_HAVE_DISC
-    hs_disc_state = c.disc_seed;
+    hs_disc_load(&hs.cfg);
 #endif
     hs_hw_uart_set_rto(c.rx_timeout_ms);
     hs_send_ack(seq, MSG_CONFIG);
@@ -776,27 +785,13 @@ static uint16_t hs_features(const edge_det_t *d, int n, float floor) {
     return 0U;
 }
 
-/* The random discriminator (harness_offload_plan.md section 3): r uniform in
- * [disc_min, disc_max), z = (r >= disc_thr).  u from xorshift32 seeded with
- * disc_seed, or from the TRNG when the seed is 0.  Returns 0, or -1 if the
- * TRNG fails (no draw). */
+/* The random discriminator (harness_offload_plan.md section 3, edge_disc.h):
+ * r uniform in [disc_min, disc_max), z = (r >= disc_thr).  u from xorshift32
+ * seeded with disc_seed, or from the TRNG when the seed is 0.  Returns 0, or
+ * -1 if the TRNG fails (no draw). */
 static int hs_discriminator(float *r, uint8_t *z) {
 #if HS_HAVE_DISC
-    uint32_t u;
-
-    if (hs.cfg.disc_seed != 0U) {
-        u = hs_disc_state;
-        u ^= u << 13;
-        u ^= u >> 17;
-        u ^= u << 5;
-        hs_disc_state = u;
-    } else if (tiku_trng_arch_read_u32(&u) != TIKU_TRNG_OK) {
-        return -1;
-    }
-    *r = hs.cfg.disc_min + (hs.cfg.disc_max - hs.cfg.disc_min) *
-                               ((float)(u >> 8) * 0x1p-24f);
-    *z = (*r >= hs.cfg.disc_thr) ? 1U : 0U;
-    return 0;
+    return edge_disc_draw(&hs_disc, r, z);
 #else
     (void)r;
     (void)z;
@@ -1160,7 +1155,7 @@ static void hs_on_init(void) {
     hs.cfg.disc_seed = HS_DEFAULT_DISC_SEED;
     hs.cfg.off_mode = OFF_MODE_NONE;
 #if HS_HAVE_DISC
-    hs_disc_state = hs.cfg.disc_seed;
+    hs_disc_load(&hs.cfg);
     tiku_trng_arch_init();
 #endif
 

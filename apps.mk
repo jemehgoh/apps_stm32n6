@@ -10,12 +10,14 @@ ifeq ($(TIKU_BOARD_DEFINE),$(BOARD_DEFINE_stm32n6570_dk))
 ifneq ($(TIKU_STM32N6_DK_EDGE_DETECT_ENABLE),1)
 ifneq ($(TIKU_STM32N6_DK_HARNESS_ENABLE),1)
 ifneq ($(TIKU_STM32N6_DK_EDGE_BENCH_ENABLE),1)
+ifneq ($(TIKU_STM32N6_DK_EDGE_BENCH_OFFLOAD_ENABLE),1)
 # TIKU_STM32N6_DK_CAMERA_PREVIEW_DISABLE=1 builds without the preview app
 # (e.g. when only flashing a model).
 ifneq ($(TIKU_STM32N6_DK_CAMERA_PREVIEW_DISABLE),1)
 APPL_SRCS += apps/stm32n6/stm32n6570_dk_camera_preview.c
 APPL_SRCS += drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c
 APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_CAMERA_PREVIEW=1
+endif
 endif
 endif
 endif
@@ -45,6 +47,18 @@ APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_EDGE_BENCH=1
 endif
 endif
 
+# Its offload variant (edge_bench_offload_plan.md): Pipe2 640x640, the
+# discriminator, UDP offload and a third marker, P3.  Select
+# BOARD=stm32n6570_dk TIKU_STM32N6_DK_EDGE_BENCH_OFFLOAD_ENABLE=1.
+ifeq ($(TIKU_BOARD_DEFINE),$(BOARD_DEFINE_stm32n6570_dk))
+ifeq ($(TIKU_STM32N6_DK_EDGE_BENCH_OFFLOAD_ENABLE),1)
+APPL_SRCS += apps/stm32n6/stm32n6570_dk_edge_bench_offload.c apps/stm32n6/edge_postprocess.c
+APPL_SRCS += apps/stm32n6/edge_pipeline.c apps/stm32n6/edge_offload.c
+APPL_SRCS += drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c
+APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_EDGE_BENCH_OFFLOAD=1
+endif
+endif
+
 # STM32N6570-DK serial harness (harness_protocol.md): the edge pipeline fed
 # with tensors from a host over the ST-LINK VCP.  Select BOARD=stm32n6570_dk
 # TIKU_STM32N6_DK_HARNESS_ENABLE=1 TIKU_SHELL_ENABLE=0.
@@ -58,10 +72,19 @@ APPL_CFLAGS += -DHS_GIT_SHA=\"$(shell git rev-parse HEAD 2>/dev/null)\"
 # adds the Pipe2 frame, discriminator and UDP offload paths (O1: stubs).
 ifeq ($(TIKU_STM32N6_DK_HARNESS_OFFLOAD),1)
 APPL_SRCS += apps/stm32n6/harness_offload.c apps/stm32n6/edge_pipeline.c
+APPL_SRCS += apps/stm32n6/edge_offload.c
 APPL_SRCS += drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c
 APPL_CFLAGS += -DHS_OFFLOAD=1 -DHS_HAVE_DISC=1
-# The laptop end of the offload (default 169.254.85.18:9000, device port
-# 9100); the N6's own address is IP=.
+edge_off_app := 1
+endif
+endif
+ifeq ($(TIKU_STM32N6_DK_EDGE_BENCH_OFFLOAD_ENABLE),1)
+edge_off_app := 1
+endif
+
+# The laptop end of the offload, for both offload variants (edge_offload.c):
+# default 169.254.85.18:9000, device port 9100; the N6's own address is IP=.
+ifeq ($(edge_off_app),1)
 hs_comma := ,
 ifdef HS_OFF_PEER_IP
 APPL_CFLAGS += -DHS_OFF_PEER_IP="{$(subst .,$(hs_comma),$(HS_OFF_PEER_IP))}"
@@ -71,7 +94,6 @@ APPL_CFLAGS += -DHS_OFF_PEER_PORT=$(HS_OFF_PEER_PORT)U
 endif
 ifdef HS_OFF_LOCAL_PORT
 APPL_CFLAGS += -DHS_OFF_LOCAL_PORT=$(HS_OFF_LOCAL_PORT)U
-endif
 endif
 endif
 endif
