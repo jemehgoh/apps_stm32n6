@@ -60,13 +60,21 @@
 #define HS_CRC_PORTS    STM32N6_GPDMA_TR1_DAP
 #endif
 
-/* Linked lists.  A block is at most 65532 bytes; a list has at most
- * HS_LLI_PER_LIST nodes after its first block, so a tensor of up to five
- * blocks (327,660 bytes: a 320x320x3 model needs 307,200) fits.  Two lists
- * (receive, CRC) of that size need HS_LLI_MAX nodes. */
+/* Linked lists.  A block is at most 65532 bytes.  The pool has nodes for two
+ * tensor lists (receive, CRC) of five blocks (327,660 bytes: a 320x320x3 model
+ * needs 307,200) and, in the offload build, one 19-block list for the
+ * 1,228,800-byte frame, which the receive and CRC channels share: a node holds
+ * no address, and the two transfers never overlap. */
 #define HS_DMA_BLOCK_MAX    65532UL
-#define HS_LLI_PER_LIST     4U
-#define HS_LLI_MAX          (2U * HS_LLI_PER_LIST)
+#define HS_LLI_TENSOR       4U
+#if defined(HS_OFFLOAD) && HS_OFFLOAD
+#define HS_LLI_FRAME        18U
+#define HS_LLI_PER_LIST     HS_LLI_FRAME
+#else
+#define HS_LLI_FRAME        0U
+#define HS_LLI_PER_LIST     HS_LLI_TENSOR
+#endif
+#define HS_LLI_MAX          (2U * HS_LLI_TENSOR + HS_LLI_FRAME)
 
 #define HS_SRAM_BASE        0x34000000UL        /* AXISRAM, secure alias */
 #define HS_SRAM_END         0x34400000UL
@@ -110,7 +118,9 @@ typedef struct {
 static tiku_pool_t   hs_lli_pool;
 static hs_dma_list_t hs_list_rx;        /* tensor RX (R5) */
 static hs_dma_list_t hs_list_crc;       /* tensor CRC */
+static hs_dma_list_t hs_list_frame;     /* frame RX and CRC; len 0: none */
 static hs_dma_list_t hs_list_tmp;       /* self-test lists */
+static const hs_dma_list_t *hs_rx_list = &hs_list_rx;   /* the list RX runs */
 static uint8_t       hs_dma_ready;
 static uint8_t       hs_dma_chan_up;    /* channels 1 and 3 set up, IRQs on */
 
@@ -318,13 +328,14 @@ static void hs_dma_teardown(void) {
     hs_list_free(&hs_list_tmp);
     hs_list_free(&hs_list_rx);
     hs_list_free(&hs_list_crc);
+    hs_list_free(&hs_list_frame);
     if (hs_lli_pool.active) {
         (void)tiku_pool_destroy(&hs_lli_pool);
     }
     hs_crc_rif_restore();
 }
 
-uint32_t hs_hw_dma_init(uint32_t tensor_len) {
+uint32_t hs_hw_dma_init(uint32_t tensor_len, uint32_t frame_len) {
     tiku_mem_request_t req = TIKU_MEM_REQUEST_DEFAULT;
     uintptr_t base;
     uintptr_t end;
@@ -365,6 +376,9 @@ uint32_t hs_hw_dma_init(uint32_t tensor_len) {
     }
     if (fault == 0U) {
         fault = hs_list_build(&hs_list_crc, tensor_len);
+    }
+    if (fault == 0U && frame_len != 0U) {
+        fault = hs_list_build(&hs_list_frame, frame_len);
     }
     if (fault != 0U) {
         hs_dma_teardown();
@@ -521,13 +535,27 @@ uint32_t hs_hw_rto_count(void) {
     return hs_rto_count;
 }
 
-/* Arm the RX DMA: USART1 RDR -> dst over the receive list, then CR3.DMAR = 1.
- * RTO stays on as the gap-between-bytes timeout.  Returns 0, or -1 if the DMA
- * setup failed, len is not the tensor length or the channel is busy. */
+/* The list for a transfer of len bytes, or NULL. */
+static const hs_dma_list_t *hs_list_for(const hs_dma_list_t *tensor,
+                                        uint32_t len) {
+    if (len == 0U) {
+        return NULL;
+    }
+    return len == tensor->len ? tensor
+                              : (len == hs_list_frame.len ? &hs_list_frame
+                                                          : NULL);
+}
+
+/* Arm the RX DMA: USART1 RDR -> dst over the list for len, then CR3.DMAR = 1.
+ * RTO stays on as the gap-between-bytes timeout.  A frame goes to PSRAM in
+ * 32-bit writes, packed from the received bytes: dst must then be word
+ * aligned.  Returns 0, or -1 if the DMA setup failed, len is neither the
+ * tensor nor the frame length or the channel is busy. */
 int hs_hw_rx_tensor_arm(void *dst, uint32_t len) {
     const uint32_t ch = HS_CH_RX;
+    const hs_dma_list_t *l = hs_list_for(&hs_list_rx, len);
 
-    if (!hs_dma_ready || !hs_uart_secure || len != hs_list_rx.len) {
+    if (!hs_dma_ready || !hs_uart_secure || l == NULL) {
         return -1;
     }
     if (TIKU_REG32(STM32N6_GPDMA_CR(ch)) & STM32N6_GPDMA_CR_EN) {
@@ -547,17 +575,20 @@ int hs_hw_rx_tensor_arm(void *dst, uint32_t len) {
     TIKU_REG32(STM32N6_GPDMA_FCR(ch)) = STM32N6_GPDMA_FCR_ALL;
     TIKU_REG32(STM32N6_GPDMA_TR1(ch)) =
         (STM32N6_GPDMA_DW_BYTE << STM32N6_GPDMA_TR1_SDW_POS) |
-        (STM32N6_GPDMA_DW_BYTE << STM32N6_GPDMA_TR1_DDW_POS) |
+        (l == &hs_list_frame
+             ? (STM32N6_GPDMA_DW_WORD << STM32N6_GPDMA_TR1_DDW_POS) |
+                   STM32N6_GPDMA_TR1_PAM_PACK
+             : (STM32N6_GPDMA_DW_BYTE << STM32N6_GPDMA_TR1_DDW_POS)) |
         STM32N6_GPDMA_TR1_DINC |
         STM32N6_GPDMA_TR1_SSEC | STM32N6_GPDMA_TR1_DSEC |
         HS_RX_PORTS;
     TIKU_REG32(STM32N6_GPDMA_TR2(ch)) =
         STM32N6_HPDMA1_REQ_USART1_RX | STM32N6_GPDMA_TR2_TCEM_LAST_LLI;
-    TIKU_REG32(STM32N6_GPDMA_BR1(ch)) = hs_list_rx.first;
+    TIKU_REG32(STM32N6_GPDMA_BR1(ch)) = l->first;
     TIKU_REG32(STM32N6_GPDMA_SAR(ch)) = (uint32_t)STM32N6_USART_RDR(HS_UART);
     TIKU_REG32(STM32N6_GPDMA_DAR(ch)) = (uint32_t)(uintptr_t)dst;
-    TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = hs_list_rx.head_base;
-    TIKU_REG32(STM32N6_GPDMA_LLR(ch)) = hs_list_rx.head_llr;
+    TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = l->head_base;
+    TIKU_REG32(STM32N6_GPDMA_LLR(ch)) = l->head_llr;
 #if HS_FAULT_INJECT
     if (hs_hw_inject == HS_INJ_RX_USEF) {
         hs_hw_inject = HS_INJ_NONE;
@@ -570,6 +601,7 @@ int hs_hw_rx_tensor_arm(void *dst, uint32_t len) {
         TIKU_REG32(STM32N6_GPDMA_LBAR(ch)) = 0UL;   /* nodes read from page 0 */
     }
 #endif
+    hs_rx_list = l;
     hs_rx_gap_mark = hs_rto_count;
     hs_rx_phase = 1U;
     TIKU_REG32(STM32N6_GPDMA_CR(ch)) = (3UL << STM32N6_GPDMA_CR_PRIO_POS) |
@@ -598,14 +630,14 @@ uint32_t hs_hw_rx_tensor_remaining(void) {
         if (llr & STM32N6_GPDMA_LLR_ULL) {
             unsigned j = 0U;
 
-            while (j < hs_list_rx.n &&
-                   ((uint32_t)(uintptr_t)hs_list_rx.node[j] &
+            while (j < hs_rx_list->n &&
+                   ((uint32_t)(uintptr_t)hs_rx_list->node[j] &
                     STM32N6_GPDMA_LLR_LA_MSK) !=
                        (llr & STM32N6_GPDMA_LLR_LA_MSK)) {
                 ++j;
             }
-            for (; j < hs_list_rx.n; ++j) {
-                rem += hs_list_rx.node[j]->br1;
+            for (; j < hs_rx_list->n; ++j) {
+                rem += hs_rx_list->node[j]->br1;
             }
         }
     } while (TIKU_REG32(STM32N6_GPDMA_LLR(ch)) != llr);
@@ -742,12 +774,11 @@ static int hs_crc_start(const void *src, const hs_dma_list_t *l) {
     return 0;
 }
 
-/* The tensor CRC over the list built at init. */
+/* The tensor or frame CRC over the list built at init. */
 int hs_hw_crc_dma_start(const void *src, uint32_t len) {
-    if (len != hs_list_crc.len) {
-        return -1;
-    }
-    return hs_crc_start(src, &hs_list_crc);
+    const hs_dma_list_t *l = hs_list_for(&hs_list_crc, len);
+
+    return l == NULL ? -1 : hs_crc_start(src, l);
 }
 
 /* CRC_DR after the CRC DMA, before the final XOR. */

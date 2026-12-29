@@ -1,4 +1,4 @@
-/* harness_proto.h: serial harness wire format, protocol version 4.
+/* harness_proto.h: serial harness wire format, protocol version 5.
  *
  * Little-endian, packed.  This header is the single source of truth for the
  * protocol (harness_protocol.md, Appendix A); the host codec and the .proto
@@ -12,17 +12,21 @@
 #define PROTO_MAGIC        0x4B54u   /* bytes 0x54 0x4B, "TK" */
 #define PROTO_MAGIC_B0     0x54u
 #define PROTO_MAGIC_B1     0x4Bu
-#define PROTO_VERSION      4u   /* 2: planar (CHW) tensor; 3: REGION_NMS times
+#define PROTO_VERSION      5u   /* 2: planar (CHW) tensor; 3: REGION_NMS times
                                    the deployed post-processing stage; 4:
                                    COMP/OFFLOAD regions, discriminator and
-                                   offload CONFIG, offload trailer */
+                                   offload CONFIG, offload trailer; 5:
+                                   FRAME_HDR */
 #define SEQ_UNSOLICITED    0xFFFFu
 #define MAX_CTRL_PAYLOAD   64u
 #define MAX_LOG_TEXT       240u
 #define FMT_INT8_RGB_PLANAR 1u  /* int8, R, G, B planes */
 #define PROF_N_REGIONS     7u
+#define FRAME_SIDE         640u     /* FRAME_HDR's image: 640x640 RGB888 */
+#define FRAME_LEN          (FRAME_SIDE * FRAME_SIDE * 3u)
 
 enum { MSG_HELLO_REQ = 0x01, MSG_CONFIG = 0x02, MSG_IMAGE_HDR = 0x03,
+       MSG_FRAME_HDR = 0x04,    /* offload build only */
        MSG_HELLO = 0x81, MSG_ACK = 0x82, MSG_READY = 0x83, MSG_RESULT = 0x84,
        MSG_LOG = 0x8E, MSG_ERROR = 0x8F };
 
@@ -55,7 +59,7 @@ enum { ST_IDLE = 0, ST_RX_TENSOR = 1, ST_RUN = 2 };
 
 /* offload_t.status bits; 0 = the frame was sent and the peer confirmed it. */
 #define OFF_STATUS_NOT_IMPL  (1u << 0)  /* this build has no offload path yet */
-#define OFF_STATUS_NO_FRAME  (1u << 1)  /* the Pipe2 frame was not complete */
+#define OFF_STATUS_NO_FRAME  (1u << 1)  /* the image came by IMAGE_HDR: no frame */
 #define OFF_STATUS_NO_LINK   (1u << 2)  /* Ethernet link down */
 #define OFF_STATUS_NO_PEER   (1u << 3)  /* the laptop's MAC is not known yet */
 #define OFF_STATUS_BAD_REPLY (1u << 4)  /* reply length or CRC wrong */
@@ -130,9 +134,22 @@ typedef struct PACKED {
     uint32_t tensor_crc;
 } img_hdr_t;
 
+/* A FRAME_SIDE x FRAME_SIDE letterboxed RGB888 image (R, G, B per pixel, rows
+ * top to bottom), sent instead of a tensor.  The board resizes the source
+ * rectangle into the destination rectangle of the model input, sets the rest
+ * to 114, quantises and runs the model; the frame itself is what the offload
+ * sends.  Neither side of the rectangle may grow. */
 typedef struct PACKED {
     uint32_t image_id;
-    uint32_t tensor_len;
+    uint32_t frame_len;         /* FRAME_LEN */
+    uint32_t frame_crc;         /* CRC-32 of the frame bytes */
+    uint16_t src_x, src_y, src_w, src_h;    /* image area in the frame */
+    uint16_t dst_x, dst_y, dst_w, dst_h;    /* image area in the model input */
+} frame_hdr_t;
+
+typedef struct PACKED {
+    uint32_t image_id;
+    uint32_t tensor_len;        /* bytes expected: the tensor or the frame */
 } ready_t;
 
 typedef struct PACKED {
@@ -194,6 +211,7 @@ _Static_assert(sizeof(hello_t)      == 68, "hello_t");
 _Static_assert(sizeof(config_t)     == 40, "config_t");
 _Static_assert(sizeof(ack_t)        ==  4, "ack_t");
 _Static_assert(sizeof(img_hdr_t)    == 20, "img_hdr_t");
+_Static_assert(sizeof(frame_hdr_t)  == 28, "frame_hdr_t");
 _Static_assert(sizeof(ready_t)      ==  8, "ready_t");
 _Static_assert(sizeof(timing_t)     == 48, "timing_t");
 _Static_assert(sizeof(result_hdr_t) == 64, "result_hdr_t");
