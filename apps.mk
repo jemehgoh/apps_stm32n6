@@ -56,6 +56,9 @@ APPL_SRCS += apps/stm32n6/stm32n6570_dk_edge_bench_offload.c apps/stm32n6/edge_p
 APPL_SRCS += apps/stm32n6/edge_pipeline.c apps/stm32n6/edge_offload.c
 APPL_SRCS += drivers/stm32n6/imx335/tiku_stm32n6570_imx335.c
 APPL_CFLAGS += -DTIKU_APP_STM32N6570_DK_EDGE_BENCH_OFFLOAD=1
+# A cycle must fit its 1000 ms period even when the laptop's results never
+# come: shorter than edge_offload.c's default of 1000 ms.
+HS_OFF_RESULT_TIMEOUT_MS ?= 250
 endif
 endif
 
@@ -94,6 +97,9 @@ APPL_CFLAGS += -DHS_OFF_PEER_PORT=$(HS_OFF_PEER_PORT)U
 endif
 ifdef HS_OFF_LOCAL_PORT
 APPL_CFLAGS += -DHS_OFF_LOCAL_PORT=$(HS_OFF_LOCAL_PORT)U
+endif
+ifdef HS_OFF_RESULT_TIMEOUT_MS
+APPL_CFLAGS += -DHS_OFF_RESULT_TIMEOUT_MS=$(HS_OFF_RESULT_TIMEOUT_MS)U
 endif
 endif
 endif
