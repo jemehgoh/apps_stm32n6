@@ -1,4 +1,4 @@
-/* harness_proto.h: serial harness wire format, protocol version 5.
+/* harness_proto.h: serial harness wire format, protocol version 6.
  *
  * Little-endian, packed.  This header is the single source of truth for the
  * protocol (harness_protocol.md, Appendix A); the host codec and the .proto
@@ -12,11 +12,12 @@
 #define PROTO_MAGIC        0x4B54u   /* bytes 0x54 0x4B, "TK" */
 #define PROTO_MAGIC_B0     0x54u
 #define PROTO_MAGIC_B1     0x4Bu
-#define PROTO_VERSION      5u   /* 2: planar (CHW) tensor; 3: REGION_NMS times
+#define PROTO_VERSION      6u   /* 2: planar (CHW) tensor; 3: REGION_NMS times
                                    the deployed post-processing stage; 4:
                                    COMP/OFFLOAD regions, discriminator and
                                    offload CONFIG, offload trailer; 5:
-                                   FRAME_HDR */
+                                   FRAME_HDR; 6: the laptop's detections in
+                                   RESULT, longer offload trailer */
 #define SEQ_UNSOLICITED    0xFFFFu
 #define MAX_CTRL_PAYLOAD   64u
 #define MAX_LOG_TEXT       240u
@@ -45,7 +46,10 @@ enum { ST_IDLE = 0, ST_RX_TENSOR = 1, ST_RUN = 2 };
 #define RES_STATUS_DEPLOY_DIFFERS (1u << 1)  /* deployed list isn't the eval list's start */
 #define RES_FLAG_DISC_VALID  (1u << 0)
 #define RES_FLAG_DISC_Z      (1u << 1)  /* the discriminator's decision z = 1 */
-#define RES_FLAG_OFFLOAD     (1u << 2)  /* an offload_t follows the features */
+#define RES_FLAG_OFFLOAD     (1u << 2)  /* the laptop's det_t[n_edge], then an
+                                           offload_t, follow the features */
+#define RES_FLAG_EDGE_FINAL  (1u << 3)  /* the laptop's list is the final result
+                                           (it may be empty); clear: the N6's */
 #define BUILD_FLAG_PROFILING (1u << 0)
 #define BUILD_FLAG_DISC      (1u << 1)
 #define BUILD_FLAG_HARNESS   (1u << 2)
@@ -57,13 +61,19 @@ enum { ST_IDLE = 0, ST_RX_TENSOR = 1, ST_RUN = 2 };
 #define OFF_MODE_JPEG        1u         /* reserved: refused until implemented */
 #define OFF_MODE_H264        2u         /* reserved: refused until implemented */
 
-/* offload_t.status bits; 0 = the frame was sent and the peer confirmed it. */
+/* offload_t.status bits; 0 with attempts > 0 = the frame was sent, the peer
+ * confirmed it and returned its detections.  With only the last two bits the
+ * frame still arrived. */
 #define OFF_STATUS_NOT_IMPL  (1u << 0)  /* this build has no offload path yet */
 #define OFF_STATUS_NO_FRAME  (1u << 1)  /* the image came by IMAGE_HDR: no frame */
 #define OFF_STATUS_NO_LINK   (1u << 2)  /* Ethernet link down */
 #define OFF_STATUS_NO_PEER   (1u << 3)  /* the laptop's MAC is not known yet */
 #define OFF_STATUS_BAD_REPLY (1u << 4)  /* reply length or CRC wrong */
 #define OFF_STATUS_TIMEOUT   (1u << 5)  /* no reply in time */
+#define OFF_STATUS_NO_RESULT (1u << 6)  /* no detections in time, or refused */
+#define OFF_STATUS_BAD_RESULT (1u << 7) /* malformed detections message */
+
+#define OFF_MAX_EDGE_DET     100u       /* cap on offload_t.n_edge */
 
 #define PACKED __attribute__((packed))
 
@@ -179,7 +189,8 @@ typedef struct PACKED {
     uint16_t reserved;
 } det_t;
 
-/* RESULT trailer, after the features, when flags has RES_FLAG_OFFLOAD. */
+/* RESULT trailer, when flags has RES_FLAG_OFFLOAD.  The n_edge det_t of the
+ * laptop, in pixels of the FRAME_SIDE frame, are between the features and it. */
 typedef struct PACKED {
     uint8_t  z;                 /* the discriminator's decision */
     uint8_t  mode;              /* OFF_MODE_* used */
@@ -191,6 +202,11 @@ typedef struct PACKED {
     uint16_t attempts;          /* sends of the message */
     uint32_t send_us;           /* first chunk queued to last chunk out */
     uint32_t wait_us;           /* last chunk out to reply complete */
+    uint32_t result_us;         /* reply to the laptop's detections complete */
+    uint32_t infer_us;          /* inference time the laptop reports */
+    uint16_t n_edge;            /* the laptop's det_t; 0 unless
+                                   RES_FLAG_EDGE_FINAL */
+    uint16_t reserved;
 } offload_t;
 
 typedef struct PACKED {
@@ -216,7 +232,7 @@ _Static_assert(sizeof(ready_t)      ==  8, "ready_t");
 _Static_assert(sizeof(timing_t)     == 48, "timing_t");
 _Static_assert(sizeof(result_hdr_t) == 64, "result_hdr_t");
 _Static_assert(sizeof(det_t)        == 24, "det_t");
-_Static_assert(sizeof(offload_t)    == 28, "offload_t");
+_Static_assert(sizeof(offload_t)    == 40, "offload_t");
 _Static_assert(sizeof(error_t)      ==  8, "error_t");
 _Static_assert(sizeof(log_hdr_t)    ==  4, "log_hdr_t");
 _Static_assert(sizeof(config_t) <= MAX_CTRL_PAYLOAD, "CONFIG fits a control payload");

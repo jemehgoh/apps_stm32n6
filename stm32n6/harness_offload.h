@@ -21,6 +21,12 @@
  * (RES_FLAG_OFFLOAD).  After profiling stops, hs_off_verify() checks the CRC
  * the laptop returned against the bytes sent.
  *
+ * The laptop follows its reply with its own detections for the frame
+ * (offload_results_plan.md); hs_off_wait_result() collects them between the
+ * two, untimed.  If both succeed they are the image's final result
+ * (RES_FLAG_EDGE_FINAL), and RESULT carries them; if not, the N6's own
+ * detections are.
+ *
  * The Ethernet driver polls: nothing interrupts REGION_NPU. */
 #ifndef HARNESS_OFFLOAD_H
 #define HARNESS_OFFLOAD_H
@@ -28,13 +34,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "edge_postprocess.h"
 #include "harness_proto.h"
 
 #define HS_OFF_FRAME_BYTES      FRAME_LEN
 
 /* Debug build (-DHS_OFF_FRAME_STATS=1): after every RESULT, a LOG with the
- * frame's checksum and channel means and the CRC-32 of the NPU input made
- * from it.  Costs untimed CPU passes over both. */
+ * frame's checksum and channel means and the CRC-32 of the NPU input made from
+ * it.  Costs untimed CPU passes over both. */
 #ifndef HS_OFF_FRAME_STATS
 #define HS_OFF_FRAME_STATS      0
 #endif
@@ -70,9 +77,19 @@ void hs_off_make_input(void *in, uint32_t len);
 void hs_off_run(const config_t *cfg, uint32_t image_id, uint8_t z, float r,
                 offload_t *out);
 
-/* After the timed stage: CRC-32 of the bytes sent against the laptop's; a
- * mismatch sets OFF_STATUS_BAD_REPLY.  Tens of ms per frame, untimed. */
-void hs_off_verify(offload_t *out);
+/* Straight after the timed stage: collect the laptop's detections, if the
+ * frame was sent and confirmed, and add their status and times to *out.
+ * Blocks up to HS_OFF_RESULT_TIMEOUT_MS. */
+void hs_off_wait_result(offload_t *out);
+
+/* After that: CRC-32 of the bytes sent against the laptop's; a mismatch sets
+ * OFF_STATUS_BAD_REPLY.  Tens of ms per frame, untimed.  Returns 1 if the
+ * laptop's detections are the final result, and sets out->n_edge; else drops
+ * them and returns 0. */
+int hs_off_verify(offload_t *out);
+
+/* The laptop's detections for RESULT, offload_t.n_edge of them. */
+const edge_det_t *hs_off_edge_dets(void);
 
 #if HS_OFF_FRAME_STATS
 /* Text for the LOG after RESULT (debug build). */

@@ -34,8 +34,11 @@ _Static_assert(EDGE_OFF_STATUS_NOT_IMPL == OFF_STATUS_NOT_IMPL &&
                EDGE_OFF_STATUS_NO_LINK == OFF_STATUS_NO_LINK &&
                EDGE_OFF_STATUS_NO_PEER == OFF_STATUS_NO_PEER &&
                EDGE_OFF_STATUS_BAD_REPLY == OFF_STATUS_BAD_REPLY &&
-               EDGE_OFF_STATUS_TIMEOUT == OFF_STATUS_TIMEOUT,
+               EDGE_OFF_STATUS_TIMEOUT == OFF_STATUS_TIMEOUT &&
+               EDGE_OFF_STATUS_NO_RESULT == OFF_STATUS_NO_RESULT &&
+               EDGE_OFF_STATUS_BAD_RESULT == OFF_STATUS_BAD_RESULT,
                "EDGE_OFF_STATUS_* equal OFF_STATUS_*");
+_Static_assert(EDGE_OFF_MAX_DET == OFF_MAX_EDGE_DET, "OFF_MAX_EDGE_DET");
 
 /* The frame lives at the start of the PSRAM frame slot: an address, not a
  * static (the slot is outside the linker's view).  The window is write-back
@@ -55,6 +58,12 @@ static struct {
     uint32_t    in_crc;         /* CRC-32 of the NPU input made from it */
 #endif
 } hs_off;
+
+/* The laptop's detections for this image, in frame pixels.  In AXISRAM1 (not
+ * zeroed at boot; hs_off_run() clears it): the image window has little room
+ * left for the stack. */
+static edge_off_dets_t hs_off_dets
+    __attribute__((section(".axisram1"), aligned(64)));
 
 /*---------------------------------------------------------------------------*/
 /* Interface                                                                 */
@@ -150,6 +159,7 @@ void hs_off_run(const config_t *cfg, uint32_t image_id, uint8_t z, float r,
     uint32_t len = 0U;
     int8_t rc;
 
+    memset(&hs_off_dets, 0, sizeof hs_off_dets);
     memset(out, 0, sizeof *out);
     out->z = z;
     out->mode = cfg->off_mode;
@@ -176,7 +186,7 @@ void hs_off_run(const config_t *cfg, uint32_t image_id, uint8_t z, float r,
     }
 
     tiku_prof_begin(HS_REGION_OFFLOAD);
-    edge_off_send(image_id, msg, len, &res);
+    edge_off_send_for_result(image_id, msg, len, &res);
     tiku_prof_end(HS_REGION_OFFLOAD);
 
     out->status |= res.status;
@@ -187,11 +197,29 @@ void hs_off_run(const config_t *cfg, uint32_t image_id, uint8_t z, float r,
     out->bytes_sent = res.bytes_sent;
 }
 
-void hs_off_verify(offload_t *out) {
+void hs_off_wait_result(offload_t *out) {
+    edge_off_wait_result(&hs_off_dets);
+    out->status |= hs_off_dets.status;
+    out->result_us = hs_off_dets.wait_us;
+    out->infer_us = hs_off_dets.infer_us;
+}
+
+int hs_off_verify(offload_t *out) {
     if (edge_off_verify() < 0) {
+        /* The boxes may describe a damaged picture. */
         out->status |= OFF_STATUS_BAD_REPLY;
         out->bytes_sent = 0U;
     }
+    if (out->attempts == 0U || out->status != 0U) {
+        hs_off_dets.n = 0U;
+        return 0;
+    }
+    out->n_edge = hs_off_dets.n;
+    return 1;
+}
+
+const edge_det_t *hs_off_edge_dets(void) {
+    return hs_off_dets.det;
 }
 
 #if HS_OFF_FRAME_STATS

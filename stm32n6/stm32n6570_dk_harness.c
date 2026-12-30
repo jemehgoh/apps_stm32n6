@@ -47,7 +47,8 @@
  *        TIKU_SHELL_ENABLE=0
  * Add TIKU_STM32N6_DK_HARNESS_OFFLOAD=1 for the offload variant
  * (harness_offload.c, harness_offload_plan.md): it accepts FRAME_HDR, RESULT
- * carries an offload_t, and HELLO has BUILD_FLAG_OFFLOAD.
+ * carries the laptop's detections and an offload_t, and HELLO has
+ * BUILD_FLAG_OFFLOAD.
  * USART1 is also the TikuOS console: nothing may print on it once the harness
  * runs, and the shell must not read it. */
 #include "tiku.h"
@@ -171,7 +172,8 @@ _Static_assert(HS_DEPLOY_MAX_OUT >= 1, "the deployed stage keeps at least one bo
 
 #define HS_HDR_SIZE             ((uint32_t)sizeof(pkt_hdr_t))
 #if HS_OFFLOAD
-#define HS_OFFLOAD_BYTES        ((uint32_t)sizeof(offload_t))
+#define HS_OFFLOAD_BYTES        ((uint32_t)sizeof(det_t) * OFF_MAX_EDGE_DET + \
+                                 (uint32_t)sizeof(offload_t))
 #else
 #define HS_OFFLOAD_BYTES        0U
 #endif
@@ -861,12 +863,31 @@ static int hs_discriminator(float *r, uint8_t *z) {
 #endif
 }
 
+/* Append n detections to a RESULT payload; returns its new end. */
+static uint8_t *hs_put_dets(uint8_t *p, const edge_det_t *e, uint32_t n) {
+    uint32_t i;
+
+    for (i = 0U; i < n; ++i) {
+        det_t d;
+
+        d.x1 = e[i].x1;
+        d.y1 = e[i].y1;
+        d.x2 = e[i].x2;
+        d.y2 = e[i].y2;
+        d.score = e[i].score;
+        d.cls = e[i].cls;
+        d.reserved = 0U;
+        memcpy(p, &d, sizeof d);
+        p += sizeof d;
+    }
+    return p;
+}
+
 /* Build RESULT in hs_tx_buf; returns the packet length. */
 static uint32_t hs_build_result(int n, uint16_t status, uint16_t n_feat,
                                 uint16_t rflags, float disc) {
     uint8_t *p = hs_tx_buf + HS_HDR_SIZE;
     result_hdr_t rh;
-    int i;
 
     memset(&rh, 0, sizeof rh);
     rh.image_id = hs.img.image_id;
@@ -879,25 +900,14 @@ static uint32_t hs_build_result(int n, uint16_t status, uint16_t n_feat,
     memcpy(p, &rh, sizeof rh);
     p += sizeof rh;
 
-    for (i = 0; i < n; ++i) {
-        det_t d;
-
-        d.x1 = hs_dets[i].x1;
-        d.y1 = hs_dets[i].y1;
-        d.x2 = hs_dets[i].x2;
-        d.y2 = hs_dets[i].y2;
-        d.score = hs_dets[i].score;
-        d.cls = hs_dets[i].cls;
-        d.reserved = 0U;
-        memcpy(p, &d, sizeof d);
-        p += sizeof d;
-    }
+    p = hs_put_dets(p, hs_dets, (uint32_t)n);
 #if HS_N_FEATURES > 0
     memcpy(p, hs_feat, 4U * n_feat);
     p += 4U * n_feat;
 #endif
 #if HS_OFFLOAD
     if (rflags & RES_FLAG_OFFLOAD) {
+        p = hs_put_dets(p, hs_off_edge_dets(), hs_off.n_edge);
         memcpy(p, &hs_off, sizeof hs_off);
         p += sizeof hs_off;
     }
@@ -1651,8 +1661,12 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
 #endif
     tiku_prof_enable(0);
 #if HS_OFFLOAD
-    /* Untimed: the laptop's CRC against the bytes sent. */
-    hs_off_verify(&hs_off);
+    /* Untimed: the laptop's detections, first because they may be waiting in
+     * the RX ring; then its CRC against the bytes sent. */
+    hs_off_wait_result(&hs_off);
+    if (hs_off_verify(&hs_off)) {
+        rflags |= RES_FLAG_EDGE_FINAL;
+    }
 #endif
 
     /* Eval stage, untimed: decode and NMS down to the eval floor, the

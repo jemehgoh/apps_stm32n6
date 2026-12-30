@@ -39,6 +39,16 @@
 /* Wait for the laptop's reply after the last chunk; no resends. */
 #define HS_OFF_REPLY_TIMEOUT_MS 300U
 #define HS_OFF_REPLY_CAP        64U
+/* Wait for the results after that reply; leaves room for a model's inference
+ * on the laptop. */
+#ifndef HS_OFF_RESULT_TIMEOUT_MS
+#define HS_OFF_RESULT_TIMEOUT_MS 1000U
+#endif
+/* Results message: status u16, n_det u16, infer_us u32, 8 reserved bytes;
+ * then per box x1, y1, x2, y2, score as float, class u16, 2 reserved bytes. */
+#define EO_RES_HDR              16U
+#define EO_RES_BOX              24U
+#define EO_RES_CAP              (EO_RES_HDR + EDGE_OFF_MAX_DET * EO_RES_BOX)
 
 static const uint8_t eo_mac[6] = {0x02, 0x54, 0x49, 0x4B, 0x55, 0x01};
 
@@ -50,9 +60,12 @@ static struct {
     const uint8_t *sent;
     uint32_t sent_len;
     uint32_t reply_crc;
+    uint8_t  result_due;        /* edge_off_wait_result() has one to collect */
 } eo;
 
 static uint8_t eo_reply[HS_OFF_REPLY_CAP];
+static uint8_t eo_results[EO_RES_CAP]
+    __attribute__((section(".axisram1"), aligned(64)));
 static uint32_t eo_crc_table[256];
 
 /*---------------------------------------------------------------------------*/
@@ -62,6 +75,32 @@ static uint32_t eo_crc_table[256];
 static uint32_t eo_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint16_t eo_be16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
+}
+
+/* A big-endian float; returns 0 for an infinity or a NaN. */
+static int eo_bef32(const uint8_t *p, float *out) {
+    const uint32_t u = eo_be32(p);
+
+    memcpy(out, &u, sizeof *out);
+    return (u & 0x7F800000UL) != 0x7F800000UL;
+}
+
+/* One box of the results message, checked; returns 0 if it is refused. */
+static int eo_box(const uint8_t *p, edge_det_t *d) {
+    const uint16_t cls = eo_be16(p + 20);
+
+    if (!eo_bef32(p, &d->x1) || !eo_bef32(p + 4, &d->y1) ||
+        !eo_bef32(p + 8, &d->x2) || !eo_bef32(p + 12, &d->y2) ||
+        !eo_bef32(p + 16, &d->score) || cls >= EDGE_OFF_N_CLASSES) {
+        return 0;
+    }
+    d->cls = (uint8_t)cls;
+    return d->x1 >= 0.0f && d->y1 >= 0.0f && d->x1 < d->x2 && d->y1 < d->y2 &&
+           d->x2 <= EDGE_OFF_SIDE && d->y2 <= EDGE_OFF_SIDE;
 }
 
 static void eo_crc_init(void) {
@@ -213,8 +252,9 @@ int edge_off_compress(uint8_t mode, const void *src, uint32_t len,
     return 0;
 }
 
-void edge_off_send(uint32_t msg_id, const void *msg, uint32_t len,
-                   edge_off_result_t *res) {
+/* The send of both entry points; res->status is 0 on a good reply. */
+static void eo_send(uint32_t msg_id, const void *msg, uint32_t len,
+                    edge_off_result_t *res) {
     tiku_kits_net_chunk_result_t cr;
     int8_t rc;
 
@@ -245,6 +285,71 @@ void edge_off_send(uint32_t msg_id, const void *msg, uint32_t len,
         eo.sent_len = len;
         eo.reply_crc = eo_be32(eo_reply + 8);
     }
+}
+
+void edge_off_send(uint32_t msg_id, const void *msg, uint32_t len,
+                   edge_off_result_t *res) {
+    eo_send(msg_id, msg, len, res);
+}
+
+void edge_off_send_for_result(uint32_t msg_id, const void *msg, uint32_t len,
+                              edge_off_result_t *res) {
+    /* Armed before the send: the results may be right behind the reply. */
+    (void)tiku_kits_net_chunk_expect(msg_id | EDGE_OFF_RESULT_ID_BIT,
+                                     eo_results, sizeof eo_results);
+    eo_send(msg_id, msg, len, res);
+    eo.result_due = res->status == 0U;
+    if (!eo.result_due) {
+        tiku_kits_net_chunk_expect_cancel();
+    }
+}
+
+void edge_off_wait_result(edge_off_dets_t *out) {
+    uint32_t len = 0U;
+    uint32_t n;
+    uint32_t i;
+    int8_t rc;
+
+    out->status = 0U;
+    out->n = 0U;
+    out->infer_us = 0U;
+    out->wait_us = 0U;
+    if (!eo.result_due) {
+        return;
+    }
+    eo.result_due = 0U;
+
+    rc = tiku_kits_net_chunk_wait(HS_OFF_RESULT_TIMEOUT_MS, &len,
+                                  &out->wait_us);
+    if (rc == TIKU_KITS_NET_ERR_OVERFLOW) {
+        out->status = EDGE_OFF_STATUS_BAD_RESULT;
+        return;
+    }
+    if (rc != TIKU_KITS_NET_OK) {
+        out->status = EDGE_OFF_STATUS_NO_RESULT;
+        return;
+    }
+    if (len < EO_RES_HDR) {
+        out->status = EDGE_OFF_STATUS_BAD_RESULT;
+        return;
+    }
+    if (eo_be16(eo_results) != 0U) {
+        out->status = EDGE_OFF_STATUS_NO_RESULT;
+        return;
+    }
+    n = eo_be16(eo_results + 2);
+    out->infer_us = eo_be32(eo_results + 4);
+    if (n > EDGE_OFF_MAX_DET || len != EO_RES_HDR + n * EO_RES_BOX) {
+        out->status = EDGE_OFF_STATUS_BAD_RESULT;
+        return;
+    }
+    for (i = 0U; i < n; ++i) {
+        if (!eo_box(eo_results + EO_RES_HDR + i * EO_RES_BOX, &out->det[i])) {
+            out->status = EDGE_OFF_STATUS_BAD_RESULT;
+            return;
+        }
+    }
+    out->n = (uint16_t)n;
 }
 
 int edge_off_verify(void) {
