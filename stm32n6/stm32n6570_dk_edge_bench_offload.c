@@ -15,7 +15,7 @@
  *   -> postprocessing
  *
  * Each cycle arms the Pipe1 snapshot (the model input) and the Pipe2 snapshot
- * (640x640 RGB565, edge_pipe2_640_hooks, into the PSRAM frame slot) back to
+ * (640x640 RGB888, edge_pipe2_640_hooks, into the PSRAM frame slot) back to
  * back, so both capture the same sensor frame. The CSI interrupts are errors
  * only (EDGE_CSI_IRQ_ERRORS): no per-frame start/end events. No LTDC, no
  * display buffers, no overlay; the LCD controller is held in reset and the
@@ -157,8 +157,8 @@
  * hands it to the DCMIPP. */
 _Static_assert(EDGE_P2_BYTES <= TIKU_HSPI_FRAME_BYTES,
                "the Pipe2 frame exceeds the PSRAM frame slot");
-_Static_assert(EDGE_P2_BYTES == 819200U,
-               "the offloaded frame is 640x640 RGB565 (563 chunks)");
+_Static_assert(EDGE_P2_BYTES == 1228800U,
+               "the offloaded frame is 640x640 RGB888 (844 chunks)");
 
 /* P3 marks the discriminator + offload span (B5..B6, step F3). PG2 is ARDUINO
  * D11 (CN12 pin 4, next to TRIG/P1/P2 on D8-D10), wired to AD2 DIO3. It is a
@@ -475,7 +475,7 @@ static int bench_camera_up(void) {
                 (unsigned)NN_CROP_SIZE, (unsigned)nn, (unsigned)nn,
                 (unsigned long)EDGE_NN_RATIO(nn), (unsigned long)EDGE_NN_DIV(nn),
                 (unsigned long)(nn * NN_CHANNELS));
-    TIKU_PRINTF("edge: pipe2 crop=%u out=%ux%u rgb565 ratio=%lu div=%lu "
+    TIKU_PRINTF("edge: pipe2 crop=%u out=%ux%u rgb888 ratio=%lu div=%lu "
                 "pitch=%lu slot=0x%08lx\n", (unsigned)EDGE_P2_CROP_SIZE,
                 (unsigned)EDGE_P2_W, (unsigned)EDGE_P2_H,
                 (unsigned long)EDGE_P2_RATIO, (unsigned long)EDGE_P2_DIV,
@@ -655,7 +655,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     TIKU_PRINTF("bench: ready build=%s %s nn=%u runs=%u period_ms=%u "
                 "keep_stream=%u pipe2=1 offload=1 disc_min=0x%08lx "
                 "disc_max=0x%08lx disc_thr=0x%08lx disc_seed=%lu force=%u "
-                "mode=%u p3=%c%u results=1\n", __DATE__, __TIME__,
+                "mode=%u p3=%c%u results=1 pix=rgb888\n", __DATE__, __TIME__,
                 (unsigned)edge_nn_size(), (unsigned)EDGE_BENCH_RUNS,
                 (unsigned)EDGE_BENCH_PERIOD_MS,
                 (unsigned)EDGE_BENCH_KEEP_STREAMING,

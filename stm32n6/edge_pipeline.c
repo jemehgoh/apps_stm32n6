@@ -31,25 +31,16 @@
 #include <arch/stm32n6/tiku_stm32n6_regs.h>
 #include "edge_pipeline.h"
 
-/* Channel order of the model input. Pipe1 writes the three bytes of a pixel in
- * one fixed order; set to 1 if the model expects the opposite one. */
-#ifndef EDGE_NN_SWAP_RB
-#define EDGE_NN_SWAP_RB     0
-#endif
-
 /* ISP black level and white balance (shared ISP: both pipes, so the NN input
  * and the panel). Without them the frames are green (channel means R 38,
  * G 64, B 44) on a ~12 pedestal, and person scores drop. Fixed gains, no
  * auto white balance; in 1/128 (Q7), < 4.0.
  *
- * EDGE_WB_R/G/B are the gains for the R, G, B bytes of the NN input (the
- * order the model is fed and the dumps show). The ISP's own red gain lands in
- * the NN's B byte and its blue gain in the NN's R byte (measured 2026-12-06:
- * raising P1EXCR1 red made the dumped frame bluer), so the macros are written
- * crosswise below. The Pipe1 frame is in the order the model wants (step 5:
- * RGB beats swapped), so only the gain fields are swapped, not the data.
  * Values: a white wall in two dumps, unclipped pixels, pedestal removed
- * (NN-R x2.23 / x2.49, NN-B x1.68 / x1.63; the mean of the two is used).
+ * (blue x2.23 / x2.49, red x1.68 / x1.63; the mean of the two is used).
+ * Until 2026-12-31 the red and blue names were exchanged, because Pipe1 wrote
+ * B, G, R and the dumps were read as R, G, B; the register values are the
+ * same.
  *
  * Register encoding (P1EXCRx): gain = MULT / 128 * 2^SHF, as ST's ISP
  * middleware uses it; P1BLCCR: 8-bit black value per channel + enable. */
@@ -60,13 +51,13 @@
 #define EDGE_ISP_BLACK      12U
 #endif
 #ifndef EDGE_WB_R_Q7
-#define EDGE_WB_R_Q7        302U    /* x2.36 */
+#define EDGE_WB_R_Q7        212U    /* x1.66 */
 #endif
 #ifndef EDGE_WB_G_Q7
 #define EDGE_WB_G_Q7        128U    /* x1.00 */
 #endif
 #ifndef EDGE_WB_B_Q7
-#define EDGE_WB_B_Q7        212U    /* x1.66 */
+#define EDGE_WB_B_Q7        302U    /* x2.36 */
 #endif
 #define EDGE_EXCR_SHF(g)    ((g) > 510U ? 2U : ((g) > 255U ? 1U : 0U))
 #define EDGE_EXCR_MULT(g)   ((((g) + (1U << EDGE_EXCR_SHF(g)) / 2U) >> \
@@ -177,6 +168,10 @@ int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
     const uint32_t nn = side;
     const uint32_t nn_ratio = nn != 0U ? EDGE_NN_RATIO(nn) : 0U;
     const uint32_t nn_div = EDGE_NN_DIV(nn);
+    /* R, G, B in memory, as the models expect. In both configs: each call
+     * writes the register. */
+    const uint32_t packer = TIKU_DCMIPP_PIXEL_PACKER_RGB888 |
+                            TIKU_DCMIPP_PIXEL_PACKER_SWAP_RB;
     const tiku_dcmipp_csi_config_t csi = {
         .lane_count = TIKU_DCMIPP_CSI_TWO_DATA_LANES,
         .lane_mapping = TIKU_DCMIPP_CSI_LANES_PHYSICAL,
@@ -189,16 +184,15 @@ int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
         .DataTypeIDA = 0x2BU,
         .DataTypeIDB = 0x2BU,
         .frame_rate = 0U,
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB888,
+        .pixel_packer = packer,
     };
     const tiku_dcmipp_isp_config_t isp = {
 #if EDGE_ISP_WB
         .black_level = (EDGE_ISP_BLACK << 24) | (EDGE_ISP_BLACK << 16) |
                        (EDGE_ISP_BLACK << 8) | 1U,
-        /* Crosswise: ISP red field = NN blue, ISP blue field = NN red. */
-        .exposure1 = EDGE_EXCR_FIELD(EDGE_WB_B_Q7, 28, 20) | 1U,
+        .exposure1 = EDGE_EXCR_FIELD(EDGE_WB_R_Q7, 28, 20) | 1U,
         .exposure2 = EDGE_EXCR_FIELD(EDGE_WB_G_Q7, 28, 20) |
-                     EDGE_EXCR_FIELD(EDGE_WB_R_Q7, 12, 4),
+                     EDGE_EXCR_FIELD(EDGE_WB_B_Q7, 12, 4),
 #endif
         .demosaic = 1U, /* RGGB, linear interpolation. */
     };
@@ -208,7 +202,7 @@ int edge_dcmipp_start_side(uint32_t side, const edge_pipe2_hooks_t *hooks,
         .downsize_control = nn_div | (nn_div << 16),
         .downsize_ratio = nn_ratio | (nn_ratio << 16),
         .downsize_destination_size = nn | (nn << 16),
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB888,
+        .pixel_packer = packer,
         .pitch = {nn * NN_CHANNELS, 0U, 0U},
     };
 
@@ -274,7 +268,8 @@ int edge_dcmipp_start(const edge_pipe2_hooks_t *hooks) {
 }
 
 /* Pipe2 (640x640 stream) steps of the DCMIPP setup, moved unchanged from
- * stm32n6570_dk_edge_detect.c. edge_dcmipp_start_side() calls them at the
+ * stm32n6570_dk_edge_detect.c (RGB565 until 2026-12-31). edge_dcmipp_start_side()
+ * calls them at the
  * same points in the register write order as when it was one function. */
 static int edge_pipe2_pre_isp(void) {
     return (tiku_dcmipp_arch_set_pipe_diff(DCMIPP_PIPEDIFF_COUPLED) !=
@@ -284,9 +279,12 @@ static int edge_pipe2_pre_isp(void) {
 }
 
 static int edge_pipe2_configure(void) {
+    /* R first in memory. In both configs: each call writes the register. */
+    const uint32_t packer = TIKU_DCMIPP_PIXEL_PACKER_RGB888 |
+                            TIKU_DCMIPP_PIXEL_PACKER_SWAP_RB;
     const tiku_dcmipp_pipe_config_t pipe2 = {
         .frame_rate = 0U,
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
+        .pixel_packer = packer,
     };
     const tiku_dcmipp_postproc_config_t pipe2_post = {
         .crop_start = EDGE_P2_CROP_X | (EDGE_P2_CROP_Y << 16),
@@ -294,7 +292,7 @@ static int edge_pipe2_configure(void) {
         .downsize_control = EDGE_P2_DIV | (EDGE_P2_DIV << 16),
         .downsize_ratio = EDGE_P2_RATIO | (EDGE_P2_RATIO << 16),
         .downsize_destination_size = EDGE_P2_W | (EDGE_P2_H << 16),
-        .pixel_packer = TIKU_DCMIPP_PIXEL_PACKER_RGB565,
+        .pixel_packer = packer,
         .pitch = {EDGE_P2_PITCH, 0U, 0U},
     };
 
@@ -572,16 +570,15 @@ int edge_npu_setup(void) {
     TIKU_PRINTF("edge: decode score_thr_pct=%d iou_pct=%d max_out=%d\n",
                 (int)(EDGE_SCORE_THR * 100.0f + 0.5f),
                 (int)(EDGE_NMS_IOU * 100.0f + 0.5f), (int)EDGE_MAX_DETS);
-    TIKU_PRINTF("edge: model ready, size=%lu rows=%lu, input %s %s, %s order, "
+    TIKU_PRINTF("edge: model ready, size=%lu rows=%lu, input %s %s, RGB order, "
                 "buffer owned by the model\n", (unsigned long)size,
                 (unsigned long)EDGE_PP_ROWS_FOR(size),
                 edge_nn.in_type == TIKU_NPU_TENSOR_INT8 ? "int8" : "uint8",
-                edge_nn.in_nchw ? "NCHW" : "NHWC",
-                EDGE_NN_SWAP_RB ? "BGR" : "RGB");
+                edge_nn.in_nchw ? "NCHW" : "NHWC");
     return 0;
 }
 
-/* Convert Pipe1's RGB888 frame into the model's input tensor: channel order,
+/* Convert Pipe1's RGB888 frame into the model's input tensor:
  * layout (NHWC or NCHW) and quantisation (q = pixel + zero_point, clamped; the
  * ST models take 0..255 pixels with the scale folded in). */
 static inline uint8_t edge_quant(uint8_t v, int zp, int lo, int hi) {
@@ -602,9 +599,6 @@ void edge_prepare_input(void) {
     uint8_t *const dst = edge_nn.in_buf;
     const size_t in_bytes = edge_nn.in_bytes;
     const uint32_t plane = (uint32_t)edge_nn.size * edge_nn.size;
-    /* Source byte of model channel 0, 1, 2 within a pixel. */
-    const unsigned s0 = EDGE_NN_SWAP_RB ? 2U : 0U;
-    const unsigned s2 = EDGE_NN_SWAP_RB ? 0U : 2U;
     uint32_t i;
 
     /* The DCMIPP wrote the frame behind the cache. */
@@ -615,17 +609,17 @@ void edge_prepare_input(void) {
         uint8_t *d2 = dst + 2U * plane;
 
         for (i = 0U; i < plane; ++i, px += NN_CHANNELS) {
-            d0[i] = edge_quant(px[s0], zp, lo, hi);
+            d0[i] = edge_quant(px[0], zp, lo, hi);
             d1[i] = edge_quant(px[1], zp, lo, hi);
-            d2[i] = edge_quant(px[s2], zp, lo, hi);
+            d2[i] = edge_quant(px[2], zp, lo, hi);
         }
     } else {
         uint8_t *d = dst;
 
         for (i = 0U; i < plane; ++i, px += NN_CHANNELS, d += NN_CHANNELS) {
-            d[0] = edge_quant(px[s0], zp, lo, hi);
+            d[0] = edge_quant(px[0], zp, lo, hi);
             d[1] = edge_quant(px[1], zp, lo, hi);
-            d[2] = edge_quant(px[s2], zp, lo, hi);
+            d[2] = edge_quant(px[2], zp, lo, hi);
         }
     }
     /* The NPU reads the tensor from memory. */

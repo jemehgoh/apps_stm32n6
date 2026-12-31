@@ -340,7 +340,7 @@ static void eo_wait_result(void) {
 }
 
 /* After a good send: CRC-32 of the bytes sent against the laptop's; about
- * 30 ms per 819,200 B.  Returns -1 on a mismatch, 0 on a match or when
+ * 45 ms per 1,228,800 B.  Returns -1 on a mismatch, 0 on a match or when
  * nothing was sent since the last call. */
 static int eo_verify(void) {
     const uint8_t *sent = eo.sent;

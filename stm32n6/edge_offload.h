@@ -118,14 +118,14 @@ int edge_off_frame_is_ready(void);
 
 /* If the request wants it, compress and send the frame and check the laptop's
  * reply (status 0 and the length).  Fills *rec, except for what
- * edge_off_finish() adds.  Blocks for the send and the reply (about 111 ms for
- * 819,200 B). */
+ * edge_off_finish() adds.  Blocks for the send and the reply (about 160 ms for
+ * 1,228,800 B). */
 void edge_off_run(const edge_off_req_t *req, edge_off_rec_t *rec);
 
 /* Straight after the timed stage, for every edge_off_run(): collect the
  * laptop's detections (blocks up to EDGE_OFF_RESULT_TIMEOUT_MS; work done
  * before this call counts in result_us), then check the CRC-32 of the bytes
- * sent against the laptop's (about 30 ms per 819,200 B).  The detections are
+ * sent against the laptop's (about 45 ms per 1,228,800 B).  The detections are
  * final only if every step was good.  Returns at once if nothing was sent. */
 void edge_off_finish(edge_off_rec_t *rec);
 
