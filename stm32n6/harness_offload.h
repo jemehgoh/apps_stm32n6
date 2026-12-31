@@ -18,12 +18,13 @@
  * slot, a pass-through for OFF_MODE_NONE), then HS_REGION_OFFLOAD (cache
  * invalidate and tiku_kits_net_chunk_call, msg_id = image_id).  The record
  * goes into offload_t, which RESULT carries after the features
- * (RES_FLAG_OFFLOAD).  After profiling stops, hs_off_verify() checks the CRC
- * the laptop returned against the bytes sent.
+ * (RES_FLAG_OFFLOAD).  The frame, the send and the rule for whose list is final
+ * are edge_offload.c's, shared with the edge bench.
  *
  * The laptop follows its reply with its own detections for the frame
- * (offload_results_plan.md); hs_off_wait_result() collects them between the
- * two, untimed.  If both succeed they are the image's final result
+ * (offload_results_plan.md).  After profiling stops, hs_off_finish() collects
+ * them, then checks the CRC the laptop returned against the bytes sent.  If
+ * both succeed they are the image's final result
  * (RES_FLAG_EDGE_FINAL), and RESULT carries them; if not, the N6's own
  * detections are.
  *
@@ -70,23 +71,20 @@ void hs_off_begin(void);
 void hs_off_make_input(void *in, uint32_t len);
 
 /* Send the current frame if z is set or cfg asks for it
- * (CFG_FLAG_OFFLOAD_FORCE), and fill *out; status 0 with attempts 0 means not
- * sent.  Called inside the timed deployed stage, with profiling on; times its
+ * (CFG_FLAG_OFFLOAD_FORCE), and start *out, which hs_off_finish() completes;
+ * status 0 with attempts 0 means not sent.  draw_failed says that a draw was
+ * tried and failed: then nothing is sent, forced or not.  Called inside the timed deployed stage, with profiling on; times its
  * own regions (HS_REGION_COMP, HS_REGION_OFFLOAD).  r is the discriminator's
  * draw, copied into *out. */
-void hs_off_run(const config_t *cfg, uint32_t image_id, uint8_t z, float r,
-                offload_t *out);
+void hs_off_run(const config_t *cfg, uint32_t image_id, int draw_failed,
+                uint8_t z, float r, offload_t *out);
 
-/* Straight after the timed stage: collect the laptop's detections, if the
- * frame was sent and confirmed, and add their status and times to *out.
- * Blocks up to HS_OFF_RESULT_TIMEOUT_MS. */
-void hs_off_wait_result(offload_t *out);
-
-/* After that: CRC-32 of the bytes sent against the laptop's; a mismatch sets
- * OFF_STATUS_BAD_REPLY.  Tens of ms per frame, untimed.  Returns 1 if the
- * laptop's detections are the final result, and sets out->n_edge; else drops
- * them and returns 0. */
-int hs_off_verify(offload_t *out);
+/* Straight after the timed stage, untimed: collect the laptop's detections, if
+ * the frame was sent and confirmed (blocks up to EDGE_OFF_RESULT_TIMEOUT_MS),
+ * check the CRC-32 of the bytes sent against the laptop's (tens of ms per
+ * frame; a mismatch sets OFF_STATUS_BAD_REPLY) and complete *out.  Returns 1
+ * if the laptop's detections are the final result, else 0. */
+int hs_off_finish(offload_t *out);
 
 /* The laptop's detections for RESULT, offload_t.n_edge of them. */
 const edge_det_t *hs_off_edge_dets(void);

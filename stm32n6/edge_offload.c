@@ -1,16 +1,16 @@
-/* edge_offload.c: the offload core shared by the harness's and the edge
+/* edge_offload.c: the offload module shared by the harness's and the edge
  * bench's offload variants; see edge_offload.h.  The Ethernet driver polls:
  * nothing here raises an interrupt. */
 #include "tiku.h"
 
-#if (defined(TIKU_APP_STM32N6570_DK_HARNESS) && defined(HS_OFFLOAD) && \
-     HS_OFFLOAD) || defined(TIKU_APP_STM32N6570_DK_EDGE_BENCH_OFFLOAD)
+#if defined(EDGE_OFFLOAD) && EDGE_OFFLOAD
 
 #include <stddef.h>
 #include <string.h>
 
 #include <arch/stm32n6/tiku_cache_arch.h>
 #include <arch/stm32n6/tiku_eth_arch.h>
+#include <arch/stm32n6/tiku_hspi_arch.h>
 #include <tikukits/net/chunk/tiku_kits_net_chunk.h>
 #include <tikukits/net/eth/tiku_kits_net_eth.h>
 #include <tikukits/net/ipv4/tiku_kits_net_ipv4.h>
@@ -21,28 +21,31 @@
 #if !(TIKU_DRV_ETH_ENABLE + 0) || !(TIKU_KITS_NET_ETH_ENABLE + 0)
 #error "The offload variant needs TIKU_DRV_ETH_ENABLE=1 and TIKU_KITS_NET_ETH_ENABLE=1"
 #endif
+#if !(TIKU_BOARD_HSPI_TIER + 0)
+#error "The offload variant needs TIKU_BOARD_HSPI_TIER=1 (boot-time PSRAM)"
+#endif
 
-/* The laptop end (apps.mk: HS_OFF_PEER_IP, HS_OFF_PEER_PORT,
- * HS_OFF_LOCAL_PORT); the defaults are the E3-E6 bench set-up.  The N6's
+/* The laptop end (apps.mk sets these from the make variables HS_OFF_PEER_IP,
+ * HS_OFF_PEER_PORT and HS_OFF_LOCAL_PORT); the defaults are the E3-E6 bench set-up.  The N6's
  * own address is the make variable IP (TIKU_KITS_NET_IP_ADDR). */
-#ifndef HS_OFF_PEER_IP
-#define HS_OFF_PEER_IP          {169, 254, 85, 18}
+#ifndef EDGE_OFF_PEER_IP
+#define EDGE_OFF_PEER_IP          {169, 254, 85, 18}
 #endif
-#ifndef HS_OFF_PEER_PORT
-#define HS_OFF_PEER_PORT        9000U
+#ifndef EDGE_OFF_PEER_PORT
+#define EDGE_OFF_PEER_PORT        9000U
 #endif
-#ifndef HS_OFF_LOCAL_PORT
-#define HS_OFF_LOCAL_PORT       9100U
+#ifndef EDGE_OFF_LOCAL_PORT
+#define EDGE_OFF_LOCAL_PORT       9100U
 #endif
 /* Autonegotiation wait at boot. */
-#define HS_OFF_LINK_WAIT_MS     4000UL
+#define EDGE_OFF_LINK_WAIT_MS     4000UL
 /* Wait for the laptop's reply after the last chunk; no resends. */
-#define HS_OFF_REPLY_TIMEOUT_MS 300U
-#define HS_OFF_REPLY_CAP        64U
+#define EDGE_OFF_REPLY_TIMEOUT_MS 300U
+#define EDGE_OFF_REPLY_CAP        64U
 /* Wait for the results after that reply; leaves room for a model's inference
  * on the laptop. */
-#ifndef HS_OFF_RESULT_TIMEOUT_MS
-#define HS_OFF_RESULT_TIMEOUT_MS 1000U
+#ifndef EDGE_OFF_RESULT_TIMEOUT_MS
+#define EDGE_OFF_RESULT_TIMEOUT_MS 1000U
 #endif
 /* Results message: status u16, n_det u16, infer_us u32, 8 reserved bytes;
  * then per box x1, y1, x2, y2, score as float, class u16, 2 reserved bytes. */
@@ -52,21 +55,41 @@
 
 static const uint8_t eo_mac[6] = {0x02, 0x54, 0x49, 0x4B, 0x55, 0x01};
 
+/* The frame lives at the start of the PSRAM frame slot: an address, not a
+ * static (the slot is outside the linker's view).  The window is write-back
+ * cached and only a DMA writes the frame: invalidate before the DMA writes it
+ * and before the CPU reads it. */
+static uint8_t *const eo_frame =
+    (uint8_t *)((uintptr_t)TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR);
+
 static struct {
     uint8_t  eth;               /* EDGE_OFF_ETH_* */
     uint8_t  speed;             /* tiku_eth_speed_t once up */
     int      eth_rc;            /* first failing driver code */
-    /* The last good send, for edge_off_verify(). */
+    uint8_t  frame_ready;       /* eo_frame holds a complete frame */
+    uint32_t frame_len;         /* its length, from edge_off_frame_begin() */
+    /* The last good send, for eo_verify(). */
     const uint8_t *sent;
     uint32_t sent_len;
     uint32_t reply_crc;
-    uint8_t  result_due;        /* edge_off_wait_result() has one to collect */
+    uint8_t  result_due;        /* eo_wait_result() has one to collect */
 } eo;
 
-static uint8_t eo_reply[HS_OFF_REPLY_CAP];
+static uint8_t eo_reply[EDGE_OFF_REPLY_CAP];
 static uint8_t eo_results[EO_RES_CAP]
     __attribute__((section(".axisram1"), aligned(64)));
 static uint32_t eo_crc_table[256];
+
+/* The laptop's detections for the last frame.  In AXISRAM1 (not zeroed at
+ * boot; edge_off_run() clears the header): the image window has little room
+ * left for the stack. */
+static struct {
+    uint16_t   status;          /* EDGE_OFF_STATUS_NO_RESULT, _BAD_RESULT or 0 */
+    uint16_t   n;               /* boxes in det; 0 unless status is 0 */
+    uint32_t   infer_us;        /* inference time the laptop reports */
+    uint32_t   wait_us;         /* the reply complete to the results complete */
+    edge_det_t det[EDGE_OFF_MAX_DET];
+} eo_dets __attribute__((section(".axisram1"), aligned(64)));
 
 /*---------------------------------------------------------------------------*/
 /* Helpers                                                                   */
@@ -130,11 +153,11 @@ static uint32_t eo_crc32(const uint8_t *p, uint32_t n) {
 /* The link is up: rings, addresses, UDP and the chunk kit. */
 static int eo_eth_finish(void) {
     static const tiku_kits_net_chunk_cfg_t cfg = {
-        .dst_ip = HS_OFF_PEER_IP,
-        .dst_port = HS_OFF_PEER_PORT,
-        .local_port = HS_OFF_LOCAL_PORT,
+        .dst_ip = EDGE_OFF_PEER_IP,
+        .dst_port = EDGE_OFF_PEER_PORT,
+        .local_port = EDGE_OFF_LOCAL_PORT,
         .chunk_data = TIKU_KITS_NET_CHUNK_DATA_MAX,
-        .timeout_ms = HS_OFF_REPLY_TIMEOUT_MS,
+        .timeout_ms = EDGE_OFF_REPLY_TIMEOUT_MS,
         .retries = 0U,
     };
     tiku_eth_link_t link;
@@ -179,7 +202,7 @@ static void eo_eth_init(void) {
         return;
     }
     /* A timeout only means no link yet: edge_off_idle() keeps looking. */
-    rc = tiku_eth_phy_start(HS_OFF_LINK_WAIT_MS);
+    rc = tiku_eth_phy_start(EDGE_OFF_LINK_WAIT_MS);
     if (rc != TIKU_ETH_OK && rc != TIKU_ETH_ERR_TIMEOUT) {
         eo.eth = EDGE_OFF_ETH_NO_PHY;
         eo.eth_rc = (int)rc;
@@ -203,6 +226,132 @@ static void eo_eth_poll(void) {
     }
 }
 
+/* EDGE_OFF_STATUS_NO_LINK or EDGE_OFF_STATUS_NO_PEER if a send cannot
+ * start, else 0. */
+static uint16_t eo_link_status(void) {
+    if (eo.eth != EDGE_OFF_ETH_UP) {
+        return EDGE_OFF_STATUS_NO_LINK;
+    }
+    if (!tiku_kits_net_eth_peer_known()) {
+        return EDGE_OFF_STATUS_NO_PEER;
+    }
+    return 0U;
+}
+
+/* The compression slot.  EDGE_OFF_MODE_NONE passes src through (*out = src);
+ * every other mode returns -1 and leaves *out unset. */
+static int eo_compress(uint8_t mode, const uint8_t *src, uint32_t len,
+                       const uint8_t **out, uint32_t *out_len) {
+    if (mode != EDGE_OFF_MODE_NONE) {
+        return -1;
+    }
+    *out = src;
+    *out_len = len;
+    return 0;
+}
+
+/* Send msg and check the laptop's reply (status 0 and the length); adds to
+ * rec->status, which stays 0 on a good reply. */
+static void eo_send(uint32_t msg_id, const uint8_t *msg, uint32_t len,
+                    edge_off_rec_t *rec) {
+    tiku_kits_net_chunk_result_t cr;
+    int8_t rc;
+
+    /* Armed before the send: the results may be right behind the reply. */
+    (void)tiku_kits_net_chunk_expect(msg_id | EDGE_OFF_RESULT_ID_BIT,
+                                     eo_results, sizeof eo_results);
+    memset(&cr, 0, sizeof cr);
+    eo.sent = NULL;
+    /* The CPU reads the frame through the cache: drop lines that may have
+     * been loaded before the DMA finished. */
+    tiku_stm32n6_dcache_invalidate(msg, len);
+    rc = tiku_kits_net_chunk_call(msg_id, msg, len, eo_reply, sizeof eo_reply,
+                                  &cr);
+
+    rec->chunks = cr.chunks;
+    rec->attempts = cr.attempts;
+    rec->send_us = cr.send_us;
+    rec->wait_us = cr.wait_us;
+    if (rc == TIKU_KITS_NET_ERR_TIMEOUT) {
+        rec->status |= EDGE_OFF_STATUS_TIMEOUT;
+    } else if (rc == TIKU_KITS_NET_ERR_NOLINK) {
+        rec->status |= EDGE_OFF_STATUS_NO_PEER;
+    } else if (rc != TIKU_KITS_NET_OK || cr.reply_len < 12U ||
+               eo_be32(eo_reply) != 0U ||
+               eo_be32(eo_reply + 4) != len) {
+        rec->status |= EDGE_OFF_STATUS_BAD_REPLY;
+    } else {
+        rec->bytes_sent = len;
+        eo.sent = msg;
+        eo.sent_len = len;
+        eo.reply_crc = eo_be32(eo_reply + 8);
+    }
+    eo.result_due = rec->status == 0U;
+    if (!eo.result_due) {
+        tiku_kits_net_chunk_expect_cancel();
+    }
+}
+
+/* Wait for the results of the last send (up to EDGE_OFF_RESULT_TIMEOUT_MS)
+ * into eo_dets and check them: one bad box refuses the whole message.
+ * Returns at once if that send failed. */
+static void eo_wait_result(void) {
+    uint32_t len = 0U;
+    uint32_t n;
+    uint32_t i;
+    int8_t rc;
+
+    if (!eo.result_due) {
+        return;
+    }
+    eo.result_due = 0U;
+
+    rc = tiku_kits_net_chunk_wait(EDGE_OFF_RESULT_TIMEOUT_MS, &len,
+                                  &eo_dets.wait_us);
+    if (rc == TIKU_KITS_NET_ERR_OVERFLOW) {
+        eo_dets.status = EDGE_OFF_STATUS_BAD_RESULT;
+        return;
+    }
+    if (rc != TIKU_KITS_NET_OK) {
+        eo_dets.status = EDGE_OFF_STATUS_NO_RESULT;
+        return;
+    }
+    if (len < EO_RES_HDR) {
+        eo_dets.status = EDGE_OFF_STATUS_BAD_RESULT;
+        return;
+    }
+    if (eo_be16(eo_results) != 0U) {
+        eo_dets.status = EDGE_OFF_STATUS_NO_RESULT;
+        return;
+    }
+    n = eo_be16(eo_results + 2);
+    eo_dets.infer_us = eo_be32(eo_results + 4);
+    if (n > EDGE_OFF_MAX_DET || len != EO_RES_HDR + n * EO_RES_BOX) {
+        eo_dets.status = EDGE_OFF_STATUS_BAD_RESULT;
+        return;
+    }
+    for (i = 0U; i < n; ++i) {
+        if (!eo_box(eo_results + EO_RES_HDR + i * EO_RES_BOX, &eo_dets.det[i])) {
+            eo_dets.status = EDGE_OFF_STATUS_BAD_RESULT;
+            return;
+        }
+    }
+    eo_dets.n = (uint16_t)n;
+}
+
+/* After a good send: CRC-32 of the bytes sent against the laptop's; about
+ * 30 ms per 819,200 B.  Returns -1 on a mismatch, 0 on a match or when
+ * nothing was sent since the last call. */
+static int eo_verify(void) {
+    const uint8_t *sent = eo.sent;
+
+    if (sent == NULL) {
+        return 0;
+    }
+    eo.sent = NULL;
+    return eo_crc32(sent, eo.sent_len) == eo.reply_crc ? 0 : -1;
+}
+
 /*---------------------------------------------------------------------------*/
 /* Interface                                                                 */
 /*---------------------------------------------------------------------------*/
@@ -222,144 +371,103 @@ void edge_off_idle(void) {
     }
 }
 
-uint8_t edge_off_eth_state(int *rc, uint8_t *speed) {
+uint8_t edge_off_eth_state(int *rc, unsigned *mbit) {
+    static const uint16_t speed[] = {10U, 100U, 1000U};
+
     if (rc != NULL) {
         *rc = eo.eth_rc;
     }
-    if (speed != NULL) {
-        *speed = eo.speed;
+    if (mbit != NULL) {
+        *mbit = speed[eo.speed <= 2U ? eo.speed : 0U];
     }
     return eo.eth;
 }
 
-uint16_t edge_off_ready(void) {
-    if (eo.eth != EDGE_OFF_ETH_UP) {
-        return EDGE_OFF_STATUS_NO_LINK;
-    }
-    if (!tiku_kits_net_eth_peer_known()) {
-        return EDGE_OFF_STATUS_NO_PEER;
-    }
-    return 0U;
+void *edge_off_frame(void) {
+    return eo_frame;
 }
 
-int edge_off_compress(uint8_t mode, const void *src, uint32_t len,
-                      const void **out, uint32_t *out_len) {
-    if (mode != EDGE_OFF_MODE_NONE) {
-        return -1;
-    }
-    *out = src;
-    *out_len = len;
-    return 0;
+void edge_off_frame_begin(uint32_t len) {
+    eo.frame_ready = 0U;
+    eo.frame_len = len;
+    /* Drop the lines of the previous frame. */
+    tiku_stm32n6_dcache_invalidate(eo_frame, len);
 }
 
-/* The send of both entry points; res->status is 0 on a good reply. */
-static void eo_send(uint32_t msg_id, const void *msg, uint32_t len,
-                    edge_off_result_t *res) {
-    tiku_kits_net_chunk_result_t cr;
-    int8_t rc;
-
-    memset(res, 0, sizeof *res);
-    memset(&cr, 0, sizeof cr);
-    eo.sent = NULL;
-    /* The CPU reads the frame through the cache: drop lines that may have
-     * been loaded before the DMA finished. */
-    tiku_stm32n6_dcache_invalidate(msg, len);
-    rc = tiku_kits_net_chunk_call(msg_id, (const uint8_t *)msg, len,
-                                  eo_reply, sizeof eo_reply, &cr);
-
-    res->chunks = cr.chunks;
-    res->attempts = cr.attempts;
-    res->send_us = cr.send_us;
-    res->wait_us = cr.wait_us;
-    if (rc == TIKU_KITS_NET_ERR_TIMEOUT) {
-        res->status |= EDGE_OFF_STATUS_TIMEOUT;
-    } else if (rc == TIKU_KITS_NET_ERR_NOLINK) {
-        res->status |= EDGE_OFF_STATUS_NO_PEER;
-    } else if (rc != TIKU_KITS_NET_OK || cr.reply_len < 12U ||
-               eo_be32(eo_reply) != 0U ||
-               eo_be32(eo_reply + 4) != len) {
-        res->status |= EDGE_OFF_STATUS_BAD_REPLY;
-    } else {
-        res->bytes_sent = len;
-        eo.sent = (const uint8_t *)msg;
-        eo.sent_len = len;
-        eo.reply_crc = eo_be32(eo_reply + 8);
-    }
+void edge_off_frame_ready(void) {
+    eo.frame_ready = 1U;
 }
 
-void edge_off_send(uint32_t msg_id, const void *msg, uint32_t len,
-                   edge_off_result_t *res) {
-    eo_send(msg_id, msg, len, res);
+int edge_off_frame_is_ready(void) {
+    return eo.frame_ready != 0U;
 }
 
-void edge_off_send_for_result(uint32_t msg_id, const void *msg, uint32_t len,
-                              edge_off_result_t *res) {
-    /* Armed before the send: the results may be right behind the reply. */
-    (void)tiku_kits_net_chunk_expect(msg_id | EDGE_OFF_RESULT_ID_BIT,
-                                     eo_results, sizeof eo_results);
-    eo_send(msg_id, msg, len, res);
-    eo.result_due = res->status == 0U;
-    if (!eo.result_due) {
-        tiku_kits_net_chunk_expect_cancel();
-    }
-}
-
-void edge_off_wait_result(edge_off_dets_t *out) {
+void edge_off_run(const edge_off_req_t *req, edge_off_rec_t *rec) {
+    const uint8_t *msg = NULL;
     uint32_t len = 0U;
-    uint32_t n;
-    uint32_t i;
-    int8_t rc;
+    int rc;
 
-    out->status = 0U;
-    out->n = 0U;
-    out->infer_us = 0U;
-    out->wait_us = 0U;
-    if (!eo.result_due) {
+    memset(rec, 0, sizeof *rec);
+    eo_dets.status = 0U;
+    eo_dets.n = 0U;
+    eo_dets.infer_us = 0U;
+    eo_dets.wait_us = 0U;
+    if (!req->want) {
         return;
     }
-    eo.result_due = 0U;
+    if (!eo.frame_ready) {
+        rec->status |= EDGE_OFF_STATUS_NO_FRAME;
+    }
+    rec->status |= eo_link_status();
+    if (rec->status != 0U) {
+        return;
+    }
 
-    rc = tiku_kits_net_chunk_wait(HS_OFF_RESULT_TIMEOUT_MS, &len,
-                                  &out->wait_us);
-    if (rc == TIKU_KITS_NET_ERR_OVERFLOW) {
-        out->status = EDGE_OFF_STATUS_BAD_RESULT;
+    if (req->phase != NULL) {
+        req->phase(EDGE_OFF_PHASE_COMP, 1U);
+    }
+    rc = eo_compress(req->mode, eo_frame, eo.frame_len, &msg, &len);
+    if (req->phase != NULL) {
+        req->phase(EDGE_OFF_PHASE_COMP, 0U);
+    }
+    if (rc != 0) {
+        rec->status |= EDGE_OFF_STATUS_NOT_IMPL;
         return;
     }
-    if (rc != TIKU_KITS_NET_OK) {
-        out->status = EDGE_OFF_STATUS_NO_RESULT;
-        return;
+
+    if (req->phase != NULL) {
+        req->phase(EDGE_OFF_PHASE_SEND, 1U);
     }
-    if (len < EO_RES_HDR) {
-        out->status = EDGE_OFF_STATUS_BAD_RESULT;
-        return;
+    eo_send(req->msg_id, msg, len, rec);
+    if (req->phase != NULL) {
+        req->phase(EDGE_OFF_PHASE_SEND, 0U);
     }
-    if (eo_be16(eo_results) != 0U) {
-        out->status = EDGE_OFF_STATUS_NO_RESULT;
-        return;
-    }
-    n = eo_be16(eo_results + 2);
-    out->infer_us = eo_be32(eo_results + 4);
-    if (n > EDGE_OFF_MAX_DET || len != EO_RES_HDR + n * EO_RES_BOX) {
-        out->status = EDGE_OFF_STATUS_BAD_RESULT;
-        return;
-    }
-    for (i = 0U; i < n; ++i) {
-        if (!eo_box(eo_results + EO_RES_HDR + i * EO_RES_BOX, &out->det[i])) {
-            out->status = EDGE_OFF_STATUS_BAD_RESULT;
-            return;
-        }
-    }
-    out->n = (uint16_t)n;
+    rec->sent = 1U;
 }
 
-int edge_off_verify(void) {
-    const uint8_t *sent = eo.sent;
-
-    if (sent == NULL) {
-        return 0;
+void edge_off_finish(edge_off_rec_t *rec) {
+    if (!rec->sent) {
+        return;
     }
-    eo.sent = NULL;
-    return eo_crc32(sent, eo.sent_len) == eo.reply_crc ? 0 : -1;
+    /* The results first: they may be waiting in the RX ring, and result_us
+     * counts from the reply. */
+    eo_wait_result();
+    rec->status |= eo_dets.status;
+    rec->result_us = eo_dets.wait_us;
+    rec->infer_us = eo_dets.infer_us;
+    if (eo_verify() < 0) {
+        /* The boxes may describe a damaged picture. */
+        rec->status |= EDGE_OFF_STATUS_BAD_REPLY;
+        rec->bytes_sent = 0U;
+    }
+    if (rec->status == 0U) {
+        rec->final = 1U;
+        rec->n_edge = eo_dets.n;
+    }
 }
 
-#endif /* harness offload or edge bench offload */
+const edge_det_t *edge_off_dets(void) {
+    return eo_dets.det;
+}
+
+#endif /* EDGE_OFFLOAD */

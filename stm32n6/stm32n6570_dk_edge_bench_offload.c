@@ -138,7 +138,7 @@
 #define EDGE_BENCH_OFFLOAD_FORCE 0
 #endif
 
-/* Compression mode (edge_off_compress). Only none exists until harness O6. */
+/* Compression mode (edge_offload.h). Only none exists until harness O6. */
 #ifndef EDGE_BENCH_OFF_MODE
 #define EDGE_BENCH_OFF_MODE     EDGE_OFF_MODE_NONE
 #endif
@@ -153,15 +153,12 @@
 #define PERIOD_TICKS        ((uint32_t)(((unsigned long)EDGE_BENCH_PERIOD_MS * \
                                          TIKU_CLOCK_SECOND) / 1000UL))
 
-/* The Pipe2 frame at the start of the PSRAM frame slot: an address, not a
- * static (the slot is outside the linker's view). The window is write-back
- * cached: bench_arm() invalidates it before the DCMIPP writes it. */
+/* The Pipe2 frame is edge_offload.c's, in the PSRAM frame slot: bench_arm()
+ * hands it to the DCMIPP. */
 _Static_assert(EDGE_P2_BYTES <= TIKU_HSPI_FRAME_BYTES,
                "the Pipe2 frame exceeds the PSRAM frame slot");
 _Static_assert(EDGE_P2_BYTES == 819200U,
                "the offloaded frame is 640x640 RGB565 (563 chunks)");
-static uint16_t *const bench_p2_frame =
-    (uint16_t *)((uintptr_t)TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR);
 
 /* P3 marks the discriminator + offload span (B5..B6, step F3). PG2 is ARDUINO
  * D11 (CN12 pin 4, next to TRIG/P1/P2 on D8-D10), wired to AD2 DIO3. It is a
@@ -346,11 +343,6 @@ static uint32_t sent_n;                 /* cycles that sent a frame          */
 static uint32_t edge_final_n;           /* cycles whose final list is the laptop's */
 static uint32_t overrun;                /* ticks handled more than a tick late */
 
-/* The laptop's detections of the last sent frame, in frame pixels. AXISRAM1
- * is not zeroed at boot: only valid once a cycle has sent. */
-static edge_off_dets_t bench_edge
-    __attribute__((section(".axisram1"), aligned(64)));
-
 /* The discriminator, from the EDGE_BENCH_DISC_* settings; reseeded at every
  * round start. */
 static edge_disc_t bench_disc = {
@@ -488,7 +480,7 @@ static int bench_camera_up(void) {
                 (unsigned)EDGE_P2_W, (unsigned)EDGE_P2_H,
                 (unsigned long)EDGE_P2_RATIO, (unsigned long)EDGE_P2_DIV,
                 (unsigned long)EDGE_P2_PITCH,
-                (unsigned long)(uintptr_t)bench_p2_frame);
+                (unsigned long)(uintptr_t)edge_off_frame());
     rc = edge_dcmipp_start_side(nn, &edge_pipe2_640_hooks,
                                 EDGE_CSI_IRQ_ERRORS);
     if (rc != 0) {
@@ -530,7 +522,7 @@ static void bench_round_teardown(int keep_camera) {
  * BENCH_ERR_ARM. */
 static int bench_arm(void) {
     const tiku_dcmipp_plane_address_t out2 = {
-        .plane = {(uintptr_t)bench_p2_frame, 0U, 0U},
+        .plane = {(uintptr_t)edge_off_frame(), 0U, 0U},
         .count = 1U,
     };
     int rc1;
@@ -538,7 +530,7 @@ static int bench_arm(void) {
 
     /* Drop any stale cache lines so they cannot be evicted over the frames the
      * DCMIPP writes (edge_arm_nn() does the same for the Pipe1 frame). */
-    tiku_stm32n6_dcache_invalidate(bench_p2_frame, EDGE_P2_BYTES);
+    edge_off_frame_begin(EDGE_P2_BYTES);
     rc1 = edge_arm_nn();
     rc2 = tiku_dcmipp_arch_pipe_start_capture(PIPE2, &out2, 0U,
                                               DCMIPP_CAPTURE_SNAPSHOT);
@@ -634,13 +626,11 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     tiku_trng_arch_init();
     edge_off_init();
     {
-        static const char *const speed_txt[] = {"10", "100", "1000"};
         int eth_rc;
-        uint8_t eth_speed;
+        unsigned mbit;
 
-        if (edge_off_eth_state(&eth_rc, &eth_speed) == EDGE_OFF_ETH_UP) {
-            TIKU_PRINTF("bench: eth link %s\n",
-                        speed_txt[eth_speed <= 2U ? eth_speed : 0U]);
+        if (edge_off_eth_state(&eth_rc, &mbit) == EDGE_OFF_ETH_UP) {
+            TIKU_PRINTF("bench: eth link %u\n", mbit);
         } else {
             TIKU_PRINTF("bench: eth link down code=%d\n", eth_rc);
         }
@@ -809,6 +799,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     int rc;
 
                     BENCH_MARK_STAGE();                         /* B1 */
+                    edge_off_frame_ready();
                     tiku_timer_stop(&edge_cycle_timer);
                     cap_ms = TICKS_TO_MS(tiku_clock_time() - t_tick);
 
@@ -867,21 +858,13 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                    state == EDGE_STATE_POSTPROCESSING) {
             int top;
             int edge_top = -1;
-            edge_off_result_t res;
-            const void *msg = NULL;
-            uint32_t len = 0U;
-            uint32_t msg_id = 0U;
+            edge_off_req_t req;
+            edge_off_rec_t rec;
             uint32_t c5;
             uint32_t c_disc;
             uint32_t c6;
-            uint16_t off_status = 0U;
             float r = 0.0f;
             uint8_t z = 0U;
-            uint8_t sent = 0U;
-            uint8_t edge_final = 0U;
-            uint32_t result_us = 0U;
-            uint32_t infer_us = 0U;
-            unsigned n_edge = 0U;
             int disc_rc;
 
             BENCH_MARK_END();                                   /* B4 */
@@ -894,49 +877,27 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
 
             /* B5..B6: the discriminator and, when it says so (or the build
              * forces it), the send. P3 marks the span; nothing else runs in
-             * it. */
-            memset(&res, 0, sizeof res);
+             * it. A failed draw sends nothing. The msg_id is unique per
+             * session; the host decodes it back. */
             BENCH_MARK_OFF_START();                             /* B5 */
             c5 = edge_cycles();
             disc_rc = edge_disc_draw(&bench_disc, &r, &z);
             c_disc = edge_cycles();
-            if (disc_rc == 0 && (z != 0U || EDGE_BENCH_OFFLOAD_FORCE)) {
-                off_status = edge_off_ready();
-                if (off_status == 0U &&
-                    edge_off_compress(EDGE_BENCH_OFF_MODE, bench_p2_frame,
-                                      EDGE_P2_BYTES, &msg, &len) != 0) {
-                    off_status = EDGE_OFF_STATUS_NOT_IMPL;
-                }
-                if (off_status == 0U) {
-                    /* Unique per session; the host decodes it back. */
-                    msg_id = (round_no << 20) | cycles_done;
-                    edge_off_send_for_result(msg_id, msg, len, &res);
-                    off_status = res.status;
-                    sent = 1U;
-                }
-            }
+            req = (edge_off_req_t){
+                .msg_id = (round_no << 20) | cycles_done,
+                .want = disc_rc == 0 && (z != 0U || EDGE_BENCH_OFFLOAD_FORCE),
+                .mode = EDGE_BENCH_OFF_MODE,
+            };
+            edge_off_run(&req, &rec);
             c6 = edge_cycles();
             BENCH_MARK_OFF_END();                               /* B6 */
 
-            /* Untimed from here. The laptop's detections come first: they may
-             * be waiting in the RX ring, and result_us counts from the reply.
-             * They are final only if every step was good, the CRC of the frame
-             * included; else the boxes may describe a damaged picture. */
-            if (sent) {
-                ++sent_n;
-                edge_off_wait_result(&bench_edge);
-                off_status |= bench_edge.status;
-                if (edge_off_verify() < 0) {
-                    off_status |= EDGE_OFF_STATUS_BAD_REPLY;
-                }
-                result_us = bench_edge.wait_us;
-                infer_us = bench_edge.infer_us;
-                if (off_status == 0U) {
-                    edge_final = 1U;
-                    ++edge_final_n;
-                    n_edge = bench_edge.n;
-                    edge_top = bench_top(bench_edge.det, (int)n_edge);
-                }
+            /* Untimed from here, the laptop's detections first. */
+            edge_off_finish(&rec);
+            sent_n += rec.sent;
+            if (rec.final) {
+                ++edge_final_n;
+                edge_top = bench_top(edge_off_dets(), (int)rec.n_edge);
             }
             if (disc_rc != 0) {
                 TIKU_PRINTF("bench: trng failed at tick %u\n",
@@ -959,21 +920,22 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                         top < 0 ? 0 :
                         bench_pct(edge_post_result.det[top].score),
                         last_pipe == GOT_DISP ? "p2" : "nn",
-                        (unsigned)z, bench_f32_bits(r), (unsigned)sent,
-                        (unsigned long)msg_id, (unsigned)off_status,
-                        (unsigned)res.chunks, (unsigned long)res.send_us,
-                        (unsigned long)res.wait_us,
+                        (unsigned)z, bench_f32_bits(r), (unsigned)rec.sent,
+                        rec.sent ? (unsigned long)req.msg_id : 0UL,
+                        (unsigned)rec.status,
+                        (unsigned)rec.chunks, (unsigned long)rec.send_us,
+                        (unsigned long)rec.wait_us,
                         bench_cycles_to_ms100(c6 - c5) / 100UL,
                         bench_cycles_to_ms100(c6 - c5) % 100UL,
                         bench_cycles_to_us100(c_disc - c5) / 100UL,
                         bench_cycles_to_us100(c_disc - c5) % 100UL,
                         TICKS_TO_MS(late_ticks),
-                        (unsigned long)result_us, (unsigned long)infer_us,
-                        n_edge,
-                        edge_top < 0 ? -1 : (int)bench_edge.det[edge_top].cls,
+                        (unsigned long)rec.result_us,
+                        (unsigned long)rec.infer_us, (unsigned)rec.n_edge,
+                        edge_top < 0 ? -1 : (int)edge_off_dets()[edge_top].cls,
                         edge_top < 0 ? 0 :
-                        bench_pct(bench_edge.det[edge_top].score),
-                        edge_final ? "edge" : "n6");
+                        bench_pct(edge_off_dets()[edge_top].score),
+                        rec.final ? "edge" : "n6");
             /* Link retry, then the frames that arrived meanwhile. */
             edge_off_idle();
         }

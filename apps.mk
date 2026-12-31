@@ -87,19 +87,21 @@ endif
 
 # The laptop end of the offload, for both offload variants (edge_offload.c):
 # default 169.254.85.18:9000, device port 9100; the N6's own address is IP=.
+# The make variables HS_OFF_* set the C macros EDGE_OFF_*.
 ifeq ($(edge_off_app),1)
+APPL_CFLAGS += -DEDGE_OFFLOAD=1
 hs_comma := ,
 ifdef HS_OFF_PEER_IP
-APPL_CFLAGS += -DHS_OFF_PEER_IP="{$(subst .,$(hs_comma),$(HS_OFF_PEER_IP))}"
+APPL_CFLAGS += -DEDGE_OFF_PEER_IP="{$(subst .,$(hs_comma),$(HS_OFF_PEER_IP))}"
 endif
 ifdef HS_OFF_PEER_PORT
-APPL_CFLAGS += -DHS_OFF_PEER_PORT=$(HS_OFF_PEER_PORT)U
+APPL_CFLAGS += -DEDGE_OFF_PEER_PORT=$(HS_OFF_PEER_PORT)U
 endif
 ifdef HS_OFF_LOCAL_PORT
-APPL_CFLAGS += -DHS_OFF_LOCAL_PORT=$(HS_OFF_LOCAL_PORT)U
+APPL_CFLAGS += -DEDGE_OFF_LOCAL_PORT=$(HS_OFF_LOCAL_PORT)U
 endif
 ifdef HS_OFF_RESULT_TIMEOUT_MS
-APPL_CFLAGS += -DHS_OFF_RESULT_TIMEOUT_MS=$(HS_OFF_RESULT_TIMEOUT_MS)U
+APPL_CFLAGS += -DEDGE_OFF_RESULT_TIMEOUT_MS=$(HS_OFF_RESULT_TIMEOUT_MS)U
 endif
 endif
 endif

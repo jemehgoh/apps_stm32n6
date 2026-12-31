@@ -1613,6 +1613,7 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
     uint16_t n_feat = 0U;
     uint16_t rflags = 0U;
     float disc = 0.0f;
+    int disc_failed = 0;                /* a draw was tried and failed */
     uint32_t len;
 
     if (hs.state != ST_RUN || tiku_event_npu_model(ev, data) != &hs_model) {
@@ -1648,6 +1649,7 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
             rflags |= RES_FLAG_DISC_VALID | (z ? RES_FLAG_DISC_Z : 0U);
         } else {
             disc = 0.0f;
+            disc_failed = 1;
         }
         tiku_prof_end(HS_REGION_DISC);
     }
@@ -1655,16 +1657,16 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
         n_feat = 0U;
     }
 #if HS_OFFLOAD
-    hs_off_run(&hs.cfg, hs.img.image_id, (rflags & RES_FLAG_DISC_Z) ? 1U : 0U,
-               disc, &hs_off);
+    hs_off_run(&hs.cfg, hs.img.image_id, disc_failed,
+               (rflags & RES_FLAG_DISC_Z) ? 1U : 0U, disc, &hs_off);
     rflags |= RES_FLAG_OFFLOAD;
+#else
+    (void)disc_failed;
 #endif
     tiku_prof_enable(0);
 #if HS_OFFLOAD
-    /* Untimed: the laptop's detections, first because they may be waiting in
-     * the RX ring; then its CRC against the bytes sent. */
-    hs_off_wait_result(&hs_off);
-    if (hs_off_verify(&hs_off)) {
+    /* Untimed: the laptop's detections and its CRC against the bytes sent. */
+    if (hs_off_finish(&hs_off)) {
         rflags |= RES_FLAG_EDGE_FINAL;
     }
 #endif
