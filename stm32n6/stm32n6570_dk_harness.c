@@ -24,9 +24,12 @@
  * (queue full) the ISR records the event in hs_irq_pending and polls the
  * process; hs_on_rx_data replays those first, so no completion is lost.
  *
- * The CPU never reads or writes the NPU input buffer (protocol section 7.4):
- * the RX DMA writes it, a second DMA feeds it to the CRC peripheral, and the
- * NPU reads it.  Its D-cache lines are cleaned and invalidated once, at boot.
+ * For an IMAGE_HDR tensor the CPU never reads or writes the NPU input buffer
+ * (protocol section 7.4): the RX DMA writes it, a second DMA feeds it to the
+ * CRC peripheral, and the NPU reads it.  Its D-cache lines are cleaned and
+ * invalidated at boot, and again after the CPU writes it from a FRAME_HDR
+ * frame (offload build), so they are never dirty when a DMA or the NPU uses
+ * the buffer.
  *
  * STATUS: the protocol layer (framing, validation, the state machine, the
  * replies) is complete.  The hardware layer is in harness_hw.c: UART set-up
@@ -43,8 +46,9 @@
  * Build: make BOARD=stm32n6570_dk TIKU_STM32N6_DK_HARNESS_ENABLE=1
  *        TIKU_SHELL_ENABLE=0
  * Add TIKU_STM32N6_DK_HARNESS_OFFLOAD=1 for the offload variant
- * (harness_offload.c, harness_offload_plan.md): RESULT then carries an
- * offload_t, and HELLO has BUILD_FLAG_OFFLOAD.
+ * (harness_offload.c, harness_offload_plan.md): it accepts FRAME_HDR, RESULT
+ * carries the laptop's detections and an offload_t, and HELLO has
+ * BUILD_FLAG_OFFLOAD.
  * USART1 is also the TikuOS console: nothing may print on it once the harness
  * runs, and the shell must not read it. */
 #include "tiku.h"
@@ -168,7 +172,8 @@ _Static_assert(HS_DEPLOY_MAX_OUT >= 1, "the deployed stage keeps at least one bo
 
 #define HS_HDR_SIZE             ((uint32_t)sizeof(pkt_hdr_t))
 #if HS_OFFLOAD
-#define HS_OFFLOAD_BYTES        ((uint32_t)sizeof(offload_t))
+#define HS_OFFLOAD_BYTES        ((uint32_t)sizeof(det_t) * OFF_MAX_EDGE_DET + \
+                                 (uint32_t)sizeof(offload_t))
 #else
 #define HS_OFFLOAD_BYTES        0U
 #endif
@@ -198,7 +203,9 @@ static struct {
     uint8_t   state;            /* ST_IDLE, ST_RX_TENSOR, ST_RUN */
     uint16_t  seq;              /* seq of the request in progress */
     config_t  cfg;
-    img_hdr_t img;              /* the tensor being received or run */
+    img_hdr_t img;              /* the tensor being received or run; for a
+                                   frame: its id, length and CRC only */
+    uint8_t   is_frame;         /* img came by FRAME_HDR */
     hello_t   hello;            /* built at boot, sent as is */
     uint8_t   model_ok;         /* model input matches the protocol */
     uint8_t   dma_ok;           /* pool, lists and CRC channel are ready */
@@ -547,6 +554,16 @@ static void hs_enter_idle(void) {
     hs_hw_rx_ring_start();
 }
 
+/* Where the transfer in progress goes: the NPU input, or the offload frame. */
+static void *hs_rx_buf(void) {
+#if HS_OFFLOAD
+    if (hs.is_frame) {
+        return hs_off_frame_buf();
+    }
+#endif
+    return hs_in_buf;
+}
+
 /* IDLE -> RX_TENSOR: arm the DMA first, then send READY. */
 static void hs_start_tensor_rx(uint16_t seq) {
     ready_t r;
@@ -558,7 +575,7 @@ static void hs_start_tensor_rx(uint16_t seq) {
         hs_hw_inject = hs.inject;
     }
 #endif
-    if (hs_hw_rx_tensor_arm(hs_in_buf, hs.img.tensor_len) != 0) {
+    if (hs_hw_rx_tensor_arm(hs_rx_buf(), hs.img.tensor_len) != 0) {
         hs_send_error(seq, ERR_INTERNAL, HS_FAULT_DMA_RX);
         hs_enter_idle();
         return;
@@ -645,17 +662,56 @@ static void hs_handle_image_hdr(uint16_t seq) {
         return;
     }
     hs.img = ih;
+    hs.is_frame = 0U;
     hs.seq = seq;
 #if HS_FAULT_INJECT
     hs_hw_inject = HS_INJ_NONE;
     hs.inject = (uint8_t)ih.reserved;
 #endif
 #if HS_OFFLOAD
-    /* The snapshot completes while the tensor arrives, before RUN. */
-    hs_off_arm();
+    hs_off_begin();
 #endif
     hs_start_tensor_rx(seq);
 }
+
+#if HS_OFFLOAD
+/* FRAME_HDR: the 640x640 RGB888 image goes to the offload buffer;
+ * hs_on_crc_done() makes the NPU input from it. */
+static void hs_handle_frame_hdr(uint16_t seq) {
+    frame_hdr_t fh;
+
+    memcpy(&fh, hs.pl, sizeof fh);
+    if (!hs.model_ok) {
+        hs_send_error(seq, ERR_BAD_FORMAT, 0U);
+        return;
+    }
+    if (fh.frame_len != FRAME_LEN ||
+        hs_off_set_rects(&fh, hs.hello.in_width) != 0) {
+        hs_send_error(seq, ERR_BAD_SHAPE, 0U);
+        return;
+    }
+    if (hs.npu_dead) {
+        hs_send_error(seq, ERR_NPU_FAIL, HS_FAULT_NPU_DEAD);
+        return;
+    }
+    if (!hs.dma_ok) {
+        hs_send_error(seq, ERR_INTERNAL, hs.dma_fault);
+        return;
+    }
+    memset(&hs.img, 0, sizeof hs.img);
+    hs.img.image_id = fh.image_id;
+    hs.img.tensor_len = fh.frame_len;
+    hs.img.tensor_crc = fh.frame_crc;
+    hs.is_frame = 1U;
+    hs.seq = seq;
+#if HS_FAULT_INJECT
+    hs_hw_inject = HS_INJ_NONE;
+    hs.inject = HS_INJ_NONE;
+#endif
+    hs_off_begin();
+    hs_start_tensor_rx(seq);
+}
+#endif
 
 /* Fixed payload size of each host request, or -1 for an unknown type. */
 static int32_t hs_request_len(uint8_t type) {
@@ -663,6 +719,9 @@ static int32_t hs_request_len(uint8_t type) {
     case MSG_HELLO_REQ: return 0;
     case MSG_CONFIG:    return (int32_t)sizeof(config_t);
     case MSG_IMAGE_HDR: return (int32_t)sizeof(img_hdr_t);
+#if HS_OFFLOAD
+    case MSG_FRAME_HDR: return (int32_t)sizeof(frame_hdr_t);
+#endif
     default:            return -1;
     }
 }
@@ -725,6 +784,11 @@ static void hs_dispatch_request(void) {
     case MSG_IMAGE_HDR:
         hs_handle_image_hdr(h->seq);
         break;
+#if HS_OFFLOAD
+    case MSG_FRAME_HDR:
+        hs_handle_frame_hdr(h->seq);
+        break;
+#endif
     default:
         break;
     }
@@ -799,12 +863,31 @@ static int hs_discriminator(float *r, uint8_t *z) {
 #endif
 }
 
+/* Append n detections to a RESULT payload; returns its new end. */
+static uint8_t *hs_put_dets(uint8_t *p, const edge_det_t *e, uint32_t n) {
+    uint32_t i;
+
+    for (i = 0U; i < n; ++i) {
+        det_t d;
+
+        d.x1 = e[i].x1;
+        d.y1 = e[i].y1;
+        d.x2 = e[i].x2;
+        d.y2 = e[i].y2;
+        d.score = e[i].score;
+        d.cls = e[i].cls;
+        d.reserved = 0U;
+        memcpy(p, &d, sizeof d);
+        p += sizeof d;
+    }
+    return p;
+}
+
 /* Build RESULT in hs_tx_buf; returns the packet length. */
 static uint32_t hs_build_result(int n, uint16_t status, uint16_t n_feat,
                                 uint16_t rflags, float disc) {
     uint8_t *p = hs_tx_buf + HS_HDR_SIZE;
     result_hdr_t rh;
-    int i;
 
     memset(&rh, 0, sizeof rh);
     rh.image_id = hs.img.image_id;
@@ -817,25 +900,14 @@ static uint32_t hs_build_result(int n, uint16_t status, uint16_t n_feat,
     memcpy(p, &rh, sizeof rh);
     p += sizeof rh;
 
-    for (i = 0; i < n; ++i) {
-        det_t d;
-
-        d.x1 = hs_dets[i].x1;
-        d.y1 = hs_dets[i].y1;
-        d.x2 = hs_dets[i].x2;
-        d.y2 = hs_dets[i].y2;
-        d.score = hs_dets[i].score;
-        d.cls = hs_dets[i].cls;
-        d.reserved = 0U;
-        memcpy(p, &d, sizeof d);
-        p += sizeof d;
-    }
+    p = hs_put_dets(p, hs_dets, (uint32_t)n);
 #if HS_N_FEATURES > 0
     memcpy(p, hs_feat, 4U * n_feat);
     p += 4U * n_feat;
 #endif
 #if HS_OFFLOAD
     if (rflags & RES_FLAG_OFFLOAD) {
+        p = hs_put_dets(p, hs_off_edge_dets(), hs_off.n_edge);
         memcpy(p, &hs_off, sizeof hs_off);
         p += sizeof hs_off;
     }
@@ -1168,10 +1240,9 @@ static void hs_on_init(void) {
     }
     hs_hello_init();
 #if HS_OFFLOAD
-    /* Camera (Pipe1 is sized from the model, so no model, no camera) and
-     * Ethernet, before the boot HELLO: autonegotiation takes seconds, which
+    /* Ethernet, before the boot HELLO: autonegotiation takes seconds, which
      * the host allows for the boot HELLO but not for a HELLO reply. */
-    hs_off_init(hs.model_ok ? hs.hello.in_width : 0U);
+    hs_off_init(hs.hello.in_scale, hs.hello.in_zero_point);
 #endif
 
     fault = hs_hw_uart_init(HS_BAUD);
@@ -1182,7 +1253,7 @@ static void hs_on_init(void) {
         return;
     }
     if (hs.model_ok) {
-        fault = hs_hw_dma_init(hs_in_bytes);
+        fault = hs_hw_dma_init(hs_in_bytes, HS_OFFLOAD ? FRAME_LEN : 0U);
         hs.dma_fault = fault;
         hs.dma_ok = (fault == 0U);
     }
@@ -1200,11 +1271,8 @@ static void hs_on_init(void) {
         hs_log(3U, hs_model_diag);
     }
 #if HS_OFFLOAD
-    for (unsigned i = 0U; i < 2U; ++i) {
-        if (hs_off_boot_text(i, hs_model_diag, sizeof hs_model_diag)) {
-            hs_log(hs_off_boot_failed(i) ? 3U : 1U, hs_model_diag);
-        }
-    }
+    hs_log(hs_off_boot_text(hs_model_diag, sizeof hs_model_diag) ? 1U : 3U,
+           hs_model_diag);
 #endif
 #if HS_CRC_SELFTEST
     hs_st_start();
@@ -1277,7 +1345,8 @@ static void hs_on_rx_gap(void) {
     }
 }
 
-/* HS_EV_TENSOR_DONE: the tensor is in SRAM.  Receiver off, CRC DMA on. */
+/* HS_EV_TENSOR_DONE: the tensor is in SRAM, or the frame in PSRAM.  Receiver
+ * off, CRC DMA on. */
 static void hs_on_tensor_done(void) {
     if (hs.state != ST_RX_TENSOR || !hs_hw_rx_tensor_complete()) {
         return;             /* stale: the transfer was aborted */
@@ -1288,7 +1357,7 @@ static void hs_on_tensor_done(void) {
         hs_hw_inject = HS_INJ_CRC_USEF;
     }
 #endif
-    if (hs_hw_crc_dma_start(hs_in_buf, hs.img.tensor_len) != 0) {
+    if (hs_hw_crc_dma_start(hs_rx_buf(), hs.img.tensor_len) != 0) {
         hs_send_error(hs.seq, ERR_INTERNAL, HS_FAULT_CRC_START);
         hs_enter_idle();
     }
@@ -1444,7 +1513,8 @@ static void hs_st_start(void) {
 
 #endif /* HS_CRC_SELFTEST */
 
-/* HS_EV_CRC_DONE: compare the CRC; start the NPU on a match. */
+/* HS_EV_CRC_DONE: compare the CRC; on a match, make the NPU input from a
+ * frame, and start the NPU. */
 static void hs_on_crc_done(void) {
     uint32_t crc;
     int rc;
@@ -1468,6 +1538,11 @@ static void hs_on_crc_done(void) {
 
     hs.state = ST_RUN;
     hs_prof_start();
+#if HS_OFFLOAD
+    if (hs.is_frame) {
+        hs_off_make_input(hs_in_buf, hs_in_bytes);
+    }
+#endif
     /* The driver times REGION_NPU, its cache work included (section 8.2). */
     rc = tiku_npu_run(&hs_model, hs_run_in, hs_run_out);
     if (rc != TIKU_NPU_OK) {
@@ -1538,6 +1613,7 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
     uint16_t n_feat = 0U;
     uint16_t rflags = 0U;
     float disc = 0.0f;
+    int disc_failed = 0;                /* a draw was tried and failed */
     uint32_t len;
 
     if (hs.state != ST_RUN || tiku_event_npu_model(ev, data) != &hs_model) {
@@ -1573,6 +1649,7 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
             rflags |= RES_FLAG_DISC_VALID | (z ? RES_FLAG_DISC_Z : 0U);
         } else {
             disc = 0.0f;
+            disc_failed = 1;
         }
         tiku_prof_end(HS_REGION_DISC);
     }
@@ -1580,20 +1657,24 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
         n_feat = 0U;
     }
 #if HS_OFFLOAD
-    hs_off_run(&hs.cfg, hs.img.image_id, (rflags & RES_FLAG_DISC_Z) ? 1U : 0U,
-               disc, &hs_off);
+    hs_off_run(&hs.cfg, hs.img.image_id, disc_failed,
+               (rflags & RES_FLAG_DISC_Z) ? 1U : 0U, disc, &hs_off);
     rflags |= RES_FLAG_OFFLOAD;
+#else
+    (void)disc_failed;
 #endif
     tiku_prof_enable(0);
 #if HS_OFFLOAD
-    /* Untimed: the laptop's CRC against the bytes sent. */
-    hs_off_verify(&hs_off);
+    /* Untimed: the laptop's detections and its CRC against the bytes sent. */
+    if (hs_off_finish(&hs_off)) {
+        rflags |= RES_FLAG_EDGE_FINAL;
+    }
 #endif
 
     /* Eval stage, untimed: decode and NMS down to the eval floor, the
      * detections RESULT returns; one extra slot detects truncation.  The NPU
-     * output is still intact: the tensor DMA is re-armed only by the next
-     * IMAGE_HDR, after this RESULT. */
+     * output is still intact: the RX DMA is re-armed only by the next
+     * request, after this RESULT. */
     n = edge_pp_run(&hs_pp_in, hs.cfg.score_floor_eval, hs.cfg.nms_iou,
                     hs_dets, (int)hs.cfg.max_det + 1);
     if (n > (int)hs.cfg.max_det) {
@@ -1622,9 +1703,8 @@ static void hs_on_npu_done(tiku_event_t ev, tiku_event_data_t data) {
     {
         char msg[MAX_LOG_TEXT];
 
-        if (hs_off_frame_stats(msg, sizeof msg)) {
-            hs_log(1U, msg);
-        }
+        hs_off_frame_stats(msg, sizeof msg);
+        hs_log(1U, msg);
     }
 #endif
 }
@@ -1704,9 +1784,6 @@ static void hs_on_exit(void) {
     hs_hw_rx_tensor_abort();
     hs_hw_rx_disable();
     hs_hw_uart_release();       /* USART1 back to the console */
-#if HS_OFFLOAD
-    hs_off_exit();
-#endif
     if (hs.model_ok) {
         (void)tiku_npu_model_unload(&hs_model);
     }
@@ -1738,10 +1815,6 @@ TIKU_PROCESS_THREAD(harness_process, ev, data) {
             hs_on_fault((uint32_t)(uintptr_t)data);
         } else if (ev == TIKU_EVENT_TIMER) {
             hs_on_timer(data);
-#if HS_OFFLOAD
-        } else if (ev == TIKU_DCMIPP_EVENT_ID) {
-            hs_off_event(data);
-#endif
         } else if (ev == TIKU_EVENT_EXIT) {
             hs_on_exit();
             break;

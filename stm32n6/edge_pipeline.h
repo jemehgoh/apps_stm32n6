@@ -10,7 +10,7 @@
  * edge_dcmipp_start() runs the sensor, CSI, ISP and Pipe1 setup and calls the
  * optional edge_pipe2_hooks_t at the points where edge_detect configures its
  * second pipe, so the register write order is the same as before the split.
- * edge_pipe2_640_hooks is that second pipe: the 640x640 RGB565 stream that
+ * edge_pipe2_640_hooks is that second pipe: the 640x640 RGB888 stream that
  * edge_detect shows on the panel and the harness's offload variant sends
  * (harness_offload_plan.md).  edge_dcmipp_start_side() is the silent core the
  * harness uses: no console output, Pipe1 size and CSI interrupts from the
@@ -57,13 +57,13 @@ _Static_assert(EDGE_NN_MAX_SIZE % 32U == 0U &&
 #define EDGE_NN_DIV(s)      ((1024U * (s) + NN_CROP_SIZE - 1U) / NN_CROP_SIZE)
 
 /* Pipe2: centre 1944x1944 crop (the full sensor height), downsized 3.04x to
- * 640x640 RGB565. */
+ * 640x640 RGB888, R, G, B in memory (as the harness's frame). */
 #define EDGE_P2_CROP_SIZE   1944U
 #define EDGE_P2_CROP_X      ((SENSOR_WIDTH - EDGE_P2_CROP_SIZE) / 2U)
 #define EDGE_P2_CROP_Y      0U
 #define EDGE_P2_W           640U
 #define EDGE_P2_H           640U
-#define EDGE_P2_PITCH       (EDGE_P2_W * 2U) /* RGB565 */
+#define EDGE_P2_PITCH       (EDGE_P2_W * 3U) /* RGB888 */
 #define EDGE_P2_BYTES       (EDGE_P2_PITCH * EDGE_P2_H)
 /* ratio = ceil(8192 * (src - 1) / dst), divider = ceil(1024 * dst / src). */
 #define EDGE_P2_RATIO       ((8192U * (EDGE_P2_CROP_SIZE - 1U) + EDGE_P2_W - 1U) / \
@@ -117,7 +117,7 @@ typedef struct {
     int (*irq)(void);
 } edge_pipe2_hooks_t;
 
-/** The 640x640 RGB565 Pipe2 stream (EDGE_P2_*), coupled to Pipe1. Capture it
+/** The 640x640 R, G, B Pipe2 stream (EDGE_P2_*), coupled to Pipe1. Capture it
  *  with tiku_dcmipp_arch_pipe_start_capture(PIPE2, ...). */
 extern const edge_pipe2_hooks_t edge_pipe2_640_hooks;
 

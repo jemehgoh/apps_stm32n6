@@ -5,7 +5,7 @@
  *   Pipe1: centre 1536x1536 crop, downsized to the model's square input side
  *          (192..320, read from the model; 8x at 192), RGB888 -> nn_in (the
  *          Neural-ART input);
- *   Pipe2: centre 1944x1944 crop, 3.04x downsize, 640x640 RGB565 -> a display
+ *   Pipe2: centre 1944x1944 crop, 3.04x downsize, 640x640 RGB888 -> a display
  *          buffer, shown on LTDC layer 1 as a 640x480 window of the frame.
  * A kernel timer fires every EDGE_PERIOD_S seconds; each tick starts one capture
  * cycle, EDGE_RUN_COUNT ticks in total. When the last cycle is done the sensor
@@ -89,6 +89,7 @@
 #define DISP_PIXELS         (DISP_W * DISP_H)
 #define DISP_PITCH          EDGE_P2_PITCH
 #define DISP_BYTES          EDGE_P2_BYTES
+#define DISP_BPP            3U      /* R, G, B in memory */
 
 /* LTDC: RK050HR18 panel, 800x480, 4/4/4 porches, active-low syncs, inverted
  * pixel clock, 25 MHz typical (ST BSP stm32n6570_discovery_lcd.c, rk050hr18.h).
@@ -121,9 +122,9 @@ _Static_assert(2UL * DISP_BYTES <= TIKU_HSPI_FRAME_BYTES,
 _Static_assert((DISP_BYTES % 64UL) == 0UL,
                "display buffers must stay 64-byte aligned");
 
-static uint16_t *const edge_disp_buf[2] = {
-    (uint16_t *)EDGE_PS_ADDR(EDGE_DISP_A_OFF),
-    (uint16_t *)EDGE_PS_ADDR(EDGE_DISP_B_OFF),
+static uint8_t *const edge_disp_buf[2] = {
+    (uint8_t *)EDGE_PS_ADDR(EDGE_DISP_A_OFF),
+    (uint8_t *)EDGE_PS_ADDR(EDGE_DISP_B_OFF),
 };
 static uint8_t edge_front;              /* on screen; the back is edge_front ^ 1 */
 
@@ -248,7 +249,7 @@ static void edge_ltdc_pins_init(void) {
 }
 
 /* Address of the visible window inside a display buffer. */
-static uintptr_t edge_window_address(const uint16_t *buffer) {
+static uintptr_t edge_window_address(const uint8_t *buffer) {
     return (uintptr_t)buffer + (uintptr_t)WINDOW_TOP_LINE * DISP_PITCH;
 }
 
@@ -277,7 +278,7 @@ static int edge_ltdc_start(void) {
         .x_end = (PANEL_WIDTH + DISP_W) / 2U,
         .y_start = 0U,
         .y_end = PANEL_HEIGHT,
-        .pixel_format = TIKU_LTDC_PIXEL_FORMAT_RGB565,
+        .pixel_format = TIKU_LTDC_PIXEL_FORMAT_RGB888_R_FIRST,
         .pitch_bytes = DISP_PITCH,
         .framebuffer_lines = PANEL_HEIGHT,
         .constant_alpha = 255U,
@@ -315,7 +316,7 @@ static int edge_ltdc_start(void) {
  * both pipes complete on the same sensor frame). Pipe2 writes the back buffer;
  * the one on screen is never a capture target. */
 static int edge_arm(void) {
-    uint16_t *const back = edge_disp_buf[edge_front ^ 1U];
+    uint8_t *const back = edge_disp_buf[edge_front ^ 1U];
     const tiku_dcmipp_plane_address_t out2 = {
         .plane = {(uintptr_t)back, 0U, 0U},
         .count = 1U,
@@ -405,7 +406,7 @@ static void edge_dump_raw(unsigned cycle) {
 }
 #endif
 
-static void edge_sample_green(const uint16_t *buffer, unsigned *min,
+static void edge_sample_green(const uint8_t *buffer, unsigned *min,
                               unsigned *max, unsigned *mean) {
     const uint32_t step = DISP_W / 40U;
     unsigned long sum = 0UL;
@@ -418,7 +419,7 @@ static void edge_sample_green(const uint16_t *buffer, unsigned *min,
     tiku_stm32n6_dcache_invalidate(buffer, DISP_BYTES);
     for (y = step / 2U; y < DISP_H; y += step) {
         for (x = step / 2U; x < DISP_W; x += step) {
-            unsigned g = ((unsigned)(buffer[y * DISP_W + x] >> 5) & 0x3FU) << 2;
+            unsigned g = buffer[y * DISP_PITCH + x * DISP_BPP + 1U];
 
             sum += g;
             if (g < lo) {
@@ -500,9 +501,10 @@ static int edge_to640y(float u) {
 #define EDGE_VIS_Y1         ((int)(WINDOW_TOP_LINE + PANEL_HEIGHT))
 #define EDGE_PALETTE_N      8U
 
-/* RGB565, indexed by cls % 8; class 0 (person) is red. */
-static const uint16_t edge_palette[EDGE_PALETTE_N] = {
-    0xF800U, 0x07E0U, 0x001FU, 0xFFE0U, 0x07FFU, 0xF81FU, 0xFD20U, 0xFFFFU,
+/* 0xRRGGBB, indexed by cls % 8; class 0 (person) is red. */
+static const uint32_t edge_palette[EDGE_PALETTE_N] = {
+    0xFF0000U, 0x00FF00U, 0x0000FFU, 0xFFFF00U,
+    0x00FFFFU, 0xFF00FFU, 0xFFA500U, 0xFFFFFFU,
 };
 static const char *const edge_palette_name[EDGE_PALETTE_N] = {
     "red", "green", "blue", "yellow", "cyan", "magenta", "orange", "white",
@@ -512,7 +514,7 @@ static const char *const edge_palette_name[EDGE_PALETTE_N] = {
 typedef struct {
     int x1, y1, x2, y2;                 /* half-open, 640-space */
     int tx, ty;                         /* outline thickness actually used */
-    uint16_t colour;
+    uint32_t colour;
 } edge_box_t;
 
 static edge_box_t edge_boxes[EDGE_MAX_DETS];
@@ -523,8 +525,8 @@ static int edge_clamp(int v, int lo, int hi) {
 }
 
 /* Half-open rectangle, clipped to the buffer width and the visible rows. */
-static void edge_fill_rect(uint16_t *buf, int x0, int y0, int x1, int y1,
-                           uint16_t colour) {
+static void edge_fill_rect(uint8_t *buf, int x0, int y0, int x1, int y1,
+                           uint32_t colour) {
     int x;
     int y;
 
@@ -533,18 +535,20 @@ static void edge_fill_rect(uint16_t *buf, int x0, int y0, int x1, int y1,
     y0 = edge_clamp(y0, EDGE_VIS_Y0, EDGE_VIS_Y1);
     y1 = edge_clamp(y1, EDGE_VIS_Y0, EDGE_VIS_Y1);
     for (y = y0; y < y1; ++y) {
-        uint16_t *row = buf + (uint32_t)y * DISP_W;
+        uint8_t *px = buf + (uint32_t)y * DISP_PITCH + (uint32_t)x0 * DISP_BPP;
 
-        for (x = x0; x < x1; ++x) {
-            row[x] = colour;
+        for (x = x0; x < x1; ++x, px += DISP_BPP) {
+            px[0] = (uint8_t)(colour >> 16);
+            px[1] = (uint8_t)(colour >> 8);
+            px[2] = (uint8_t)colour;
         }
     }
 }
 
 /* Outline of EDGE_BOX_THICK px, drawn inside the box. Returns 1 if some of
  * it is on screen (and records it for edge_overlay_check), else 0. */
-static int edge_draw_box(uint16_t *buf, int x1, int y1, int x2, int y2,
-                         uint16_t colour) {
+static int edge_draw_box(uint8_t *buf, int x1, int y1, int x2, int y2,
+                         uint32_t colour) {
     edge_box_t *b;
     int t;
 
@@ -587,7 +591,7 @@ static int edge_box_covers(const edge_box_t *b, int x, int y) {
 }
 
 /* Expected colour at (x, y): that of the last box drawn over it. */
-static int edge_expected(int x, int y, uint16_t *colour) {
+static int edge_expected(int x, int y, uint32_t *colour) {
     int k;
 
     for (k = edge_box_count - 1; k >= 0; --k) {
@@ -603,7 +607,7 @@ static int edge_expected(int x, int y, uint16_t *colour) {
  * cleaned, so dropping its lines loses nothing) and count the pixels that do
  * not hold the box colour: a missing clean shows up here as camera pixels.
  * *checked gets the number of pixels compared. */
-static int edge_overlay_check(const uint16_t *buf, int *checked) {
+static int edge_overlay_check(const uint8_t *buf, int *checked) {
     int mism = 0;
     int n = 0;
     int k;
@@ -623,17 +627,19 @@ static int edge_overlay_check(const uint16_t *buf, int *checked) {
         px[2] = b->x1;         py[2] = my;             /* left */
         px[3] = b->x2 - 1;     py[3] = my;             /* right */
         for (s = 0; s < 4; ++s) {
-            const volatile uint16_t *p;
-            uint16_t want;
+            const volatile uint8_t *p;
+            uint32_t want;
 
             if (py[s] < EDGE_VIS_Y0 || py[s] >= EDGE_VIS_Y1 ||
                 !edge_expected(px[s], py[s], &want)) {
                 continue;
             }
-            p = buf + (uint32_t)py[s] * DISP_W + (uint32_t)px[s];
-            tiku_stm32n6_dcache_invalidate((const void *)p, sizeof(*p));
+            p = buf + (uint32_t)py[s] * DISP_PITCH +
+                (uint32_t)px[s] * DISP_BPP;
+            tiku_stm32n6_dcache_invalidate((const void *)p, DISP_BPP);
             ++n;
-            if (*p != want) {
+            if ((((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2]) !=
+                want) {
                 ++mism;
             }
         }

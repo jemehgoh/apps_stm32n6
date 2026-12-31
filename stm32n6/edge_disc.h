@@ -14,6 +14,12 @@
 
 #include <arch/stm32n6/tiku_trng_arch.h>
 
+/* Test hook: 1 makes every draw from the TRNG (seed 0) fail, to check what the
+ * apps do then. */
+#ifndef EDGE_DISC_TEST_FAIL
+#define EDGE_DISC_TEST_FAIL 0
+#endif
+
 typedef struct {
     float    min;               /* r is drawn uniform in [min, max) */
     float    max;
@@ -39,7 +45,8 @@ static inline int edge_disc_draw(edge_disc_t *d, float *r, uint8_t *z) {
         u ^= u >> 17;
         u ^= u << 5;
         d->state = u;
-    } else if (tiku_trng_arch_read_u32(&u) != TIKU_TRNG_OK) {
+    } else if (EDGE_DISC_TEST_FAIL ||
+               tiku_trng_arch_read_u32(&u) != TIKU_TRNG_OK) {
         return -1;
     }
     *r = d->min + (d->max - d->min) * ((float)(u >> 8) * 0x1p-24f);

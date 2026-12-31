@@ -5,6 +5,8 @@
  * UDP offload of the Pipe2 frame to the laptop and a third marker pin, P3
  * (PG2, see below). After B4 each cycle draws z and, when z = 1 or the build
  * forces it, sends the 640x640 frame (edge_offload.c); P3 marks that span.
+ * The laptop then returns its detections, which become the cycle's final list
+ * unless some step of the offload failed.
  *
  * The edge_detect pipeline without the display, with stage markers for an
  * external logic analyser (Analog Discovery 2):
@@ -13,7 +15,7 @@
  *   -> postprocessing
  *
  * Each cycle arms the Pipe1 snapshot (the model input) and the Pipe2 snapshot
- * (640x640 RGB565, edge_pipe2_640_hooks, into the PSRAM frame slot) back to
+ * (640x640 RGB888, edge_pipe2_640_hooks, into the PSRAM frame slot) back to
  * back, so both capture the same sensor frame. The CSI interrupts are errors
  * only (EDGE_CSI_IRQ_ERRORS): no per-frame start/end events. No LTDC, no
  * display buffers, no overlay; the LCD controller is held in reset and the
@@ -40,12 +42,17 @@
  *   B3 NPU done             TIKU_EVENT_NPU_DONE, before the cache invalidate
  *   B4 postprocessing done  EDGE_EV_POST_DONE
  *   B5 offload start        right after B4, before the discriminator draw
- *   B6 offload done         after the send (or the draw alone), before the
- *                           untimed CRC check, log line and RX drain
+ *   B6 offload done         after the laptop's reply (or the draw alone),
+ *                           before the untimed wait for the laptop's
+ *                           detections, CRC check, log line and RX drain
  * P1 is high from B0 to B4. P2 is low at B0 and toggles at B1, B2, B3 and B4,
  * so a valid cycle has exactly four P2 edges inside the P1 pulse: the
  * edge_bench pattern. P3 is high from B5 to B6, outside the P1 pulse; a draw
  * alone (no send) is under a microsecond, too short for the AD2 to see.
+ *
+ * Completion is reported on serial: the cycle line comes after the laptop's
+ * detections (or the time limit for them) if the frame was sent, else after
+ * the draw. So the round's done line follows the last cycle's detections.
  *
  * Ethernet comes up at boot (autonegotiation blocks for seconds) and stays up
  * between rounds. The discriminator restarts at its seed at every round start,
@@ -131,7 +138,7 @@
 #define EDGE_BENCH_OFFLOAD_FORCE 0
 #endif
 
-/* Compression mode (edge_off_compress). Only none exists until harness O6. */
+/* Compression mode (edge_offload.h). Only none exists until harness O6. */
 #ifndef EDGE_BENCH_OFF_MODE
 #define EDGE_BENCH_OFF_MODE     EDGE_OFF_MODE_NONE
 #endif
@@ -146,15 +153,12 @@
 #define PERIOD_TICKS        ((uint32_t)(((unsigned long)EDGE_BENCH_PERIOD_MS * \
                                          TIKU_CLOCK_SECOND) / 1000UL))
 
-/* The Pipe2 frame at the start of the PSRAM frame slot: an address, not a
- * static (the slot is outside the linker's view). The window is write-back
- * cached: bench_arm() invalidates it before the DCMIPP writes it. */
+/* The Pipe2 frame is edge_offload.c's, in the PSRAM frame slot: bench_arm()
+ * hands it to the DCMIPP. */
 _Static_assert(EDGE_P2_BYTES <= TIKU_HSPI_FRAME_BYTES,
                "the Pipe2 frame exceeds the PSRAM frame slot");
-_Static_assert(EDGE_P2_BYTES == 819200U,
-               "the offloaded frame is 640x640 RGB565 (563 chunks)");
-static uint16_t *const bench_p2_frame =
-    (uint16_t *)((uintptr_t)TIKU_HSPI_MMAP_BASE + TIKU_HSPI_FRAME_ADDR);
+_Static_assert(EDGE_P2_BYTES == 1228800U,
+               "the offloaded frame is 640x640 RGB888 (844 chunks)");
 
 /* P3 marks the discriminator + offload span (B5..B6, step F3). PG2 is ARDUINO
  * D11 (CN12 pin 4, next to TRIG/P1/P2 on D8-D10), wired to AD2 DIO3. It is a
@@ -335,7 +339,8 @@ static int last_tick_seen;
 static int camera_on;
 static unsigned long npu_min_x10;
 static unsigned long npu_max_x10;
-static uint32_t sent_n;                 /* cycles that called edge_off_send */
+static uint32_t sent_n;                 /* cycles that sent a frame          */
+static uint32_t edge_final_n;           /* cycles whose final list is the laptop's */
 static uint32_t overrun;                /* ticks handled more than a tick late */
 
 /* The discriminator, from the EDGE_BENCH_DISC_* settings; reseeded at every
@@ -354,6 +359,24 @@ static unsigned long bench_f32_bits(float f) {
 
     memcpy(&u, &f, sizeof u);
     return (unsigned long)u;
+}
+
+/* The index of the best box, or -1 for an empty list. */
+static int bench_top(const edge_det_t *det, int n) {
+    int top = -1;
+    int i;
+
+    for (i = 0; i < n; ++i) {
+        if (top < 0 || det[i].score > det[top].score) {
+            top = i;
+        }
+    }
+    return top;
+}
+
+/* A score in whole percent. */
+static int bench_pct(float score) {
+    return (int)(score * 100.0f + 0.5f);
 }
 
 /* Hundredths of a microsecond, at the kernel's measured cycle rate. */
@@ -428,6 +451,7 @@ static void bench_round_reset(void) {
     npu_min_x10 = 0xFFFFFFFFUL;
     npu_max_x10 = 0UL;
     sent_n = 0U;
+    edge_final_n = 0U;
     overrun = 0U;
     /* Every round's z sequence starts at the seed, whatever ran before
      * (retried or reloaded rounds): the harness's reseed-on-CONFIG rule. */
@@ -451,12 +475,12 @@ static int bench_camera_up(void) {
                 (unsigned)NN_CROP_SIZE, (unsigned)nn, (unsigned)nn,
                 (unsigned long)EDGE_NN_RATIO(nn), (unsigned long)EDGE_NN_DIV(nn),
                 (unsigned long)(nn * NN_CHANNELS));
-    TIKU_PRINTF("edge: pipe2 crop=%u out=%ux%u rgb565 ratio=%lu div=%lu "
+    TIKU_PRINTF("edge: pipe2 crop=%u out=%ux%u rgb888 ratio=%lu div=%lu "
                 "pitch=%lu slot=0x%08lx\n", (unsigned)EDGE_P2_CROP_SIZE,
                 (unsigned)EDGE_P2_W, (unsigned)EDGE_P2_H,
                 (unsigned long)EDGE_P2_RATIO, (unsigned long)EDGE_P2_DIV,
                 (unsigned long)EDGE_P2_PITCH,
-                (unsigned long)(uintptr_t)bench_p2_frame);
+                (unsigned long)(uintptr_t)edge_off_frame());
     rc = edge_dcmipp_start_side(nn, &edge_pipe2_640_hooks,
                                 EDGE_CSI_IRQ_ERRORS);
     if (rc != 0) {
@@ -498,7 +522,7 @@ static void bench_round_teardown(int keep_camera) {
  * BENCH_ERR_ARM. */
 static int bench_arm(void) {
     const tiku_dcmipp_plane_address_t out2 = {
-        .plane = {(uintptr_t)bench_p2_frame, 0U, 0U},
+        .plane = {(uintptr_t)edge_off_frame(), 0U, 0U},
         .count = 1U,
     };
     int rc1;
@@ -506,7 +530,7 @@ static int bench_arm(void) {
 
     /* Drop any stale cache lines so they cannot be evicted over the frames the
      * DCMIPP writes (edge_arm_nn() does the same for the Pipe1 frame). */
-    tiku_stm32n6_dcache_invalidate(bench_p2_frame, EDGE_P2_BYTES);
+    edge_off_frame_begin(EDGE_P2_BYTES);
     rc1 = edge_arm_nn();
     rc2 = tiku_dcmipp_arch_pipe_start_capture(PIPE2, &out2, 0U,
                                               DCMIPP_CAPTURE_SNAPSHOT);
@@ -602,13 +626,11 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     tiku_trng_arch_init();
     edge_off_init();
     {
-        static const char *const speed_txt[] = {"10", "100", "1000"};
         int eth_rc;
-        uint8_t eth_speed;
+        unsigned mbit;
 
-        if (edge_off_eth_state(&eth_rc, &eth_speed) == EDGE_OFF_ETH_UP) {
-            TIKU_PRINTF("bench: eth link %s\n",
-                        speed_txt[eth_speed <= 2U ? eth_speed : 0U]);
+        if (edge_off_eth_state(&eth_rc, &mbit) == EDGE_OFF_ETH_UP) {
+            TIKU_PRINTF("bench: eth link %u\n", mbit);
         } else {
             TIKU_PRINTF("bench: eth link down code=%d\n", eth_rc);
         }
@@ -633,7 +655,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
     TIKU_PRINTF("bench: ready build=%s %s nn=%u runs=%u period_ms=%u "
                 "keep_stream=%u pipe2=1 offload=1 disc_min=0x%08lx "
                 "disc_max=0x%08lx disc_thr=0x%08lx disc_seed=%lu force=%u "
-                "mode=%u p3=%c%u\n", __DATE__, __TIME__,
+                "mode=%u p3=%c%u results=1 pix=rgb888\n", __DATE__, __TIME__,
                 (unsigned)edge_nn_size(), (unsigned)EDGE_BENCH_RUNS,
                 (unsigned)EDGE_BENCH_PERIOD_MS,
                 (unsigned)EDGE_BENCH_KEEP_STREAMING,
@@ -777,6 +799,7 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                     int rc;
 
                     BENCH_MARK_STAGE();                         /* B1 */
+                    edge_off_frame_ready();
                     tiku_timer_stop(&edge_cycle_timer);
                     cap_ms = TICKS_TO_MS(tiku_clock_time() - t_tick);
 
@@ -833,19 +856,15 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             }
         } else if (ev == EDGE_EV_POST_DONE &&
                    state == EDGE_STATE_POSTPROCESSING) {
-            int i;
-            int top = -1;
-            edge_off_result_t res;
-            const void *msg = NULL;
-            uint32_t len = 0U;
-            uint32_t msg_id = 0U;
+            int top;
+            int edge_top = -1;
+            edge_off_req_t req;
+            edge_off_rec_t rec;
             uint32_t c5;
             uint32_t c_disc;
             uint32_t c6;
-            uint16_t off_status = 0U;
             float r = 0.0f;
             uint8_t z = 0U;
-            uint8_t sent = 0U;
             int disc_rc;
 
             BENCH_MARK_END();                                   /* B4 */
@@ -854,58 +873,44 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             post_x10 = edge_cycles_to_ms10(edge_post_result.cycles);
             state = EDGE_STATE_IDLE;
             ++cycles_done;
-            for (i = 0; i < edge_post_result.count; ++i) {
-                if (top < 0 ||
-                    edge_post_result.det[i].score >
-                        edge_post_result.det[top].score) {
-                    top = i;
-                }
-            }
+            top = bench_top(edge_post_result.det, edge_post_result.count);
 
             /* B5..B6: the discriminator and, when it says so (or the build
              * forces it), the send. P3 marks the span; nothing else runs in
-             * it. */
-            memset(&res, 0, sizeof res);
+             * it. A failed draw sends nothing. The msg_id is unique per
+             * session; the host decodes it back. */
             BENCH_MARK_OFF_START();                             /* B5 */
             c5 = edge_cycles();
             disc_rc = edge_disc_draw(&bench_disc, &r, &z);
             c_disc = edge_cycles();
-            if (disc_rc == 0 && (z != 0U || EDGE_BENCH_OFFLOAD_FORCE)) {
-                off_status = edge_off_ready();
-                if (off_status == 0U &&
-                    edge_off_compress(EDGE_BENCH_OFF_MODE, bench_p2_frame,
-                                      EDGE_P2_BYTES, &msg, &len) != 0) {
-                    off_status = EDGE_OFF_STATUS_NOT_IMPL;
-                }
-                if (off_status == 0U) {
-                    /* Unique per session; the host decodes it back. */
-                    msg_id = (round_no << 20) | cycles_done;
-                    edge_off_send(msg_id, msg, len, &res);
-                    off_status = res.status;
-                    sent = 1U;
-                }
-            }
+            req = (edge_off_req_t){
+                .msg_id = (round_no << 20) | cycles_done,
+                .want = disc_rc == 0 && (z != 0U || EDGE_BENCH_OFFLOAD_FORCE),
+                .mode = EDGE_BENCH_OFF_MODE,
+            };
+            edge_off_run(&req, &rec);
             c6 = edge_cycles();
             BENCH_MARK_OFF_END();                               /* B6 */
 
-            /* Untimed from here: the CRC check, the log line, the RX drain. */
+            /* Untimed from here, the laptop's detections first. */
+            edge_off_finish(&rec);
+            sent_n += rec.sent;
+            if (rec.final) {
+                ++edge_final_n;
+                edge_top = bench_top(edge_off_dets(), (int)rec.n_edge);
+            }
             if (disc_rc != 0) {
                 TIKU_PRINTF("bench: trng failed at tick %u\n",
                             (unsigned)tick);
                 error = BENCH_ERR_TRNG;
-            }
-            if (sent) {
-                ++sent_n;
-                if (off_status == 0U && edge_off_verify() < 0) {
-                    off_status |= EDGE_OFF_STATUS_BAD_REPLY;
-                }
             }
             TIKU_PRINTF("bench: cycle=%u cap_ms=%lu prep_ms=%lu.%lu "
                         "npu_ms=%lu.%lu post_ms=%lu.%lu total_ms=%lu "
                         "dets=%d top=%d:%d last=%s z=%u r=0x%08lx sent=%u "
                         "msg_id=%lu off_status=0x%02x chunks=%u send_us=%lu "
                         "wait_us=%lu off_ms=%lu.%02lu disc_us=%lu.%02lu "
-                        "late_ms=%lu\n", (unsigned)cycles_done,
+                        "late_ms=%lu result_us=%lu infer_us=%lu n_edge=%u "
+                        "edge_top=%d:%d final=%s\n", (unsigned)cycles_done,
                         cap_ms,
                         prep_x10 / 10UL, prep_x10 % 10UL,
                         npu_x10 / 10UL, npu_x10 % 10UL,
@@ -913,18 +918,24 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
                         edge_post_result.count,
                         top < 0 ? -1 : (int)edge_post_result.det[top].cls,
                         top < 0 ? 0 :
-                        (int)(edge_post_result.det[top].score * 100.0f +
-                              0.5f),
+                        bench_pct(edge_post_result.det[top].score),
                         last_pipe == GOT_DISP ? "p2" : "nn",
-                        (unsigned)z, bench_f32_bits(r), (unsigned)sent,
-                        (unsigned long)msg_id, (unsigned)off_status,
-                        (unsigned)res.chunks, (unsigned long)res.send_us,
-                        (unsigned long)res.wait_us,
+                        (unsigned)z, bench_f32_bits(r), (unsigned)rec.sent,
+                        rec.sent ? (unsigned long)req.msg_id : 0UL,
+                        (unsigned)rec.status,
+                        (unsigned)rec.chunks, (unsigned long)rec.send_us,
+                        (unsigned long)rec.wait_us,
                         bench_cycles_to_ms100(c6 - c5) / 100UL,
                         bench_cycles_to_ms100(c6 - c5) % 100UL,
                         bench_cycles_to_us100(c_disc - c5) / 100UL,
                         bench_cycles_to_us100(c_disc - c5) % 100UL,
-                        TICKS_TO_MS(late_ticks));
+                        TICKS_TO_MS(late_ticks),
+                        (unsigned long)rec.result_us,
+                        (unsigned long)rec.infer_us, (unsigned)rec.n_edge,
+                        edge_top < 0 ? -1 : (int)edge_off_dets()[edge_top].cls,
+                        edge_top < 0 ? 0 :
+                        bench_pct(edge_off_dets()[edge_top].score),
+                        rec.final ? "edge" : "n6");
             /* Link retry, then the frames that arrived meanwhile. */
             edge_off_idle();
         }
@@ -958,14 +969,16 @@ TIKU_PROCESS_THREAD(edge_main_process, ev, data) {
             bstate = BENCH_WAIT;
             TIKU_PRINTF("bench: round=%u done cycles=%u skipped=%u stray=%u "
                         "ignored_trig=%u npu_runs=%u npu_ms_min=%lu.%lu "
-                        "npu_ms_max=%lu.%lu sent=%u overrun=%u\n",
+                        "npu_ms_max=%lu.%lu sent=%u overrun=%u "
+                        "edge_final=%u\n",
                         (unsigned)round_no,
                         (unsigned)cycles_done, (unsigned)skipped,
                         (unsigned)stray, (unsigned)ignored_trig,
                         (unsigned)npu_runs,
                         npu_min_x10 / 10UL, npu_min_x10 % 10UL,
                         npu_max_x10 / 10UL, npu_max_x10 % 10UL,
-                        (unsigned)sent_n, (unsigned)overrun);
+                        (unsigned)sent_n, (unsigned)overrun,
+                        (unsigned)edge_final_n);
             bench_csi_print();
         }
     }

@@ -124,7 +124,8 @@ void hs_hw_rx_flush(void);
 uint32_t hs_hw_rx_drops(void);
 uint32_t hs_hw_rto_count(void);         /* receiver timeouts seen by the ISR */
 
-/* RX DMA of the tensor: arm, bytes still to come, abort; receiver off. */
+/* RX DMA of the tensor, or of the frame (offload build; dst word aligned),
+ * told apart by len: arm, bytes still to come, abort; receiver off. */
 int hs_hw_rx_tensor_arm(void *dst, uint32_t len);
 uint32_t hs_hw_rx_tensor_remaining(void);
 void hs_hw_rx_tensor_abort(void);
@@ -137,18 +138,18 @@ int hs_hw_rx_tensor_complete(void);
 int hs_hw_rx_gap_fresh(void);
 
 /* HPDMA1 linked lists and the CRC unit (R4).  Creates the node pool on
- * tiku_mem_pool_create, builds the receive and CRC lists for tensor_len bytes,
- * makes the CRC unit secure (undone by hs_hw_uart_release) and sets up
+ * tiku_mem_pool_create, builds the receive and CRC lists for tensor_len bytes
+ * and, if frame_len is not 0 (offload build), the frame's list, makes the CRC unit secure (undone by hs_hw_uart_release) and sets up
  * channel 3.  Returns 0, or an HS_FAULT_POOL_* / HS_FAULT_CRC_SECURE code with
  * everything undone.  Call after hs_hw_uart_init. */
-uint32_t hs_hw_dma_init(uint32_t tensor_len);
+uint32_t hs_hw_dma_init(uint32_t tensor_len, uint32_t frame_len);
 
 /* TX DMA of one packet.  Returns 0, or -1 if len is out of range or a
  * transfer is still running. */
 int hs_hw_tx_start(const void *buf, uint32_t len);
 
-/* CRC of the tensor by DMA over the prebuilt list: start (len must be the
- * tensor_len given to hs_hw_dma_init), then read CRC_DR once HS_EV_CRC_DONE
+/* CRC of the tensor or frame by DMA over the prebuilt list: start (len must be
+ * the tensor_len or frame_len given to hs_hw_dma_init), then read CRC_DR once HS_EV_CRC_DONE
  * arrives.  Returns 0, or -1 if the channel is busy, the length is wrong or
  * hs_hw_dma_init failed. */
 int hs_hw_crc_dma_start(const void *src, uint32_t len);
